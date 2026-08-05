@@ -1,0 +1,27 @@
+{
+  "updated": "2026-08-03",
+  "scope": "Local freight-provider index for western US remote Amazon FCs; exact code matching only.",
+  "warehouses": [
+    "ABQ2",
+    "FAT1",
+    "FAT2",
+    "GEU3",
+    "LAS1",
+    "MCE1",
+    "OAK4",
+    "PDX6",
+    "PHX1",
+    "PHX3",
+    "PHX5",
+    "PHX6",
+    "PHX7",
+    "PSC2",
+    "RNO1",
+    "SCK4",
+    "SCK8",
+    "SLC2",
+    "XLX2",
+    "XLX3",
+    "XLX7"
+  ]
+}

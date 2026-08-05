@@ -1,0 +1,10 @@
+ziniao:
+  browser:
+    version: v6
+    client_path: 'D:\Program Files\ziniao\ziniao.exe'
+    webdriver_path: 'D:\webdriver'
+    socket_port: 16851
+  user_info:
+    company: 'YOUR_COMPANY'
+    username: 'YOUR_USERNAME'
+    password: 'YOUR_PASSWORD'

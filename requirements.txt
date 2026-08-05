@@ -1,0 +1,4 @@
+requests>=2.32
+selenium>=4.29
+PyYAML>=6.0
+openpyxl>=3.1
