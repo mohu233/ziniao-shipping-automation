@@ -1,11 +1,11 @@
-# ZiNiao Shipping Automation
+# ZiNiao Warehouse Refresher
 
-紫鸟 WebDriver 自动化脚本，用于连接紫鸟客户端、打开店铺浏览器，并根据发货 Excel 表执行发货流程。
+紫鸟 WebDriver 自动化脚本，主要用于 Amazon 发货流程中的“刷仓库”：连接紫鸟客户端、打开店铺浏览器，并根据发货 Excel 表推进发货流程。在遇到偏远仓库时，脚本会尝试重新刷新仓库分配，尽量避免刷到偏远仓造成不必要的运费。
 
 ## 项目文件
 
-- `ziniao_login.py`：主程序和紫鸟 WebDriver 客户端。
-- `western_remote_warehouses.json`：西部远程仓库编码配置。
+- `ziniao_login.py`：主程序、紫鸟 WebDriver 客户端和刷仓库流程。
+- `western_remote_warehouses.json`：需要避开的偏远仓库编码配置。
 - `requirements.txt`：Python 依赖。
 - `config.example.yaml`：配置模板，上传 GitHub 时不要提交真实 `config.yaml`。
 - `发货/`：发货表目录，运行时放入 `发货.xlsx`。
@@ -37,7 +37,7 @@ Copy-Item config.example.yaml config.yaml
 python ziniao_login.py
 ```
 
-紫鸟客户端需要提前开启 WebDriver 权限。
+紫鸟客户端需要提前开启 WebDriver 权限。脚本会根据 `western_remote_warehouses.json` 判断是否命中需要避开的偏远仓库，并在流程中尝试重新刷新仓库分配。
 
 ## 发货表格式
 
