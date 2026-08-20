@@ -1,109 +1,120 @@
 # ZiNiao Warehouse Refresher
 
-紫鸟 WebDriver 自动化脚本，主要用于 Amazon 发货流程中的“刷仓库”：连接紫鸟客户端、打开店铺浏览器，并根据发货 Excel 表推进发货流程。在遇到偏远仓库时，脚本会尝试重新刷新仓库分配，尽量避免刷到偏远仓造成不必要的运费。
+[中文](README.zh-CN.md) | **English**
 
-## 本次更新
+ZiNiao WebDriver automation script designed to streamline Amazon shipping workflows. The script connects to the ZiNiao client, opens store browsers, and automates the shipping process based on shipping Excel spreadsheets. It intelligently handles cases where remote/isolated warehouses need to be avoided.
 
-- 支持超过 10 个箱子的货件：自动下载 Amazon 装箱模板、按 SKU 和箱号填写数量及箱规，并上传填写后的 Excel。
-- 上传前校验模板 SKU、预计数量、箱数和逐箱数量，避免错填或错传装箱数据。
-- 增强多页 SKU、紫鸟 Selenium 会话重连、页面等待和流程恢复能力。
+## Latest Updates
 
-## 项目文件
+- Support for shipments with more than 10 boxes: automatically downloads Amazon packing templates, fills quantities and box specifications by SKU and box number, and uploads the completed Excel.
+- Pre-upload validation of template SKUs, expected quantities, total boxes, and per-box quantities to prevent data entry errors.
+- Enhanced multi-page SKU handling, ZiNiao Selenium session reconnection, page wait strategies, and process recovery capabilities.
 
-- `ziniao_login.py`：主程序、紫鸟 WebDriver 客户端和刷仓库流程。
-- `shipping_documents.py`：根据同一份发货表输出报关单和跨境通 SKU 推送文件。
-- `western_remote_warehouses.json`：需要避开的偏远仓库编码配置。
-- `requirements.txt`：Python 依赖。
-- `config.example.yaml`：配置模板，上传 GitHub 时不要提交真实 `config.yaml`。
-- `发货/`：发货表目录，运行时放入 `发货.xlsx`。
-- `tests/`：单元测试。
+## Project Files
 
-## 使用方法
+- `ziniao_login.py` – Main program, ZiNiao WebDriver client, and warehouse refresh workflow.
+- `shipping_documents.py` – Generates customs declarations and cross-border SKU push files from the same shipping spreadsheet.
+- `western_remote_warehouses.json` – Configuration for remote warehouse codes to avoid.
+- `requirements.txt` – Python dependencies.
+- `config.example.yaml` – Configuration template (do not commit `config.yaml` with real credentials).
+- `发货/` – Shipping documents directory; place `发货.xlsx` here at runtime.
+- `tests/` – Unit tests.
 
-1. 安装依赖：
+## Quick Start
+
+### 1. Install Dependencies
 
 ```powershell
 pip install -r requirements.txt
 ```
 
-2. 复制配置模板并填写本机紫鸟路径和账号信息：
+### 2. Configure
+
+Copy the example config and add your ZiNiao path and account credentials:
 
 ```powershell
 Copy-Item config.example.yaml config.yaml
 ```
 
-3. 将发货表放到：
+### 3. Prepare Shipping Data
 
-```text
+Place the shipping spreadsheet at:
+
+```
 发货/发货.xlsx
 ```
 
-4. 运行：
+### 4. Run
 
 ```powershell
 python ziniao_login.py
 ```
 
-紫鸟客户端需要提前开启 WebDriver 权限。脚本会根据 `western_remote_warehouses.json` 判断是否命中需要避开的偏远仓库，并在流程中尝试重新刷新仓库分配。
+The ZiNiao client must have WebDriver permissions enabled beforehand. The script checks `western_remote_warehouses.json` to determine if a remote warehouse should be avoided, and attempts to refresh warehouse assignments during the workflow if necessary.
 
-当货件超过 10 箱时，程序会使用 Amazon 提供的装箱模板完成批量填写与上传；可填写箱数取决于 Amazon 下载模板中实际提供的箱子列。
+When a shipment exceeds 10 boxes, the program uses the Amazon packing template to perform batch filling and uploading. The number of fillable boxes depends on the actual box columns provided in the template downloaded from Amazon.
 
-## 发货表格式
+## Shipping Spreadsheet Format
 
-程序读取 `发货/发货.xlsx`，并在运行时提示选择：
+The program reads `发货/发货.xlsx` and prompts you to select:
 
-- `1`：空运，读取 B 列 SKU、F 列实际装箱、G 列箱子编号。
-- `2`：海运，读取 B 列 SKU、I 列实际装箱、J 列箱子编号。
+- `1` – Air Shipping: reads SKU from column B, actual packing from column F, box numbers from column G.
+- `2` – Sea Shipping: reads SKU from column B, actual packing from column I, box numbers from column J.
 
-装箱数量和箱号按位置一一对应。例如：
+Packing quantities and box numbers correspond by position. For example:
 
-```text
+```
 F = 44 15
 G = 1 2
 ```
 
-会转换为：
+Converts to:
 
 ```python
 packing = {"1": 44, "2": 15}
 ```
 
-## 输出报关单
+## Generate Customs Declarations
 
-将本地四联报关模板放到 `报关文件/原件.xls`，发货表的 L-Q 列需依次填写重量、材质、成本、毛重、品名和工艺。以海运为例：
+Place your local four-part customs template at `报关文件/原件.xls`. Columns L–Q of the shipping spreadsheet must contain, in order: weight, material, cost, gross weight, product name, and craft. Example for sea shipping:
 
 ```powershell
 python shipping_documents.py customs --mode sea
 ```
 
-默认输出到 `报关文件/输出报关单.xls`，包含报关单、发票、箱单和合同。空运使用 `--mode air`；模板、输出路径以及 HSCode、品牌、电商企业等字段均可通过 `--help` 中的参数调整。
+Outputs to `报关文件/输出报关单.xls` by default, including declarations, invoices, packing lists, and contracts. Use `--mode air` for air shipping. Templates, output paths, and fields like HS Code, brand, and cross-border enterprise can be customized via command options.
 
-## 输出推送文件
+For all options:
 
-将跨境通 SKU 导入模板放到 `推送文件/原件.xlsx`，并准备 `推送文件/索引表.xlsx`。索引表第一、二列分别为 SKU 和 FNSKU，首行为表头。以海运为例：
+```powershell
+python shipping_documents.py customs --help
+```
+
+## Generate Push Files
+
+Place your cross-border SKU import template at `推送文件/原件.xlsx` and prepare the index file at `推送文件/索引表.xlsx`. The first two columns of the index file should be SKU and FNSKU, with headers in the first row. Example for sea shipping:
 
 ```powershell
 python shipping_documents.py push --mode sea
 ```
 
-默认输出到 `推送文件/output.xlsx`。程序会先检查本次货件的每个 SKU 都存在对应 FNSKU，再填写母 SKU、申报要素、重量、成本、企业和站点信息。
+Outputs to `推送文件/output.xlsx` by default. The program first validates that each SKU in the shipment has a corresponding FNSKU, then fills in parent SKU, declaration elements, weight, cost, enterprise, and site information.
 
-查看两个命令的全部路径及业务参数：
+For all options:
 
 ```powershell
-python shipping_documents.py customs --help
 python shipping_documents.py push --help
 ```
 
-## 测试
+## Testing
 
 ```powershell
 python -m unittest discover -s tests
 ```
 
-## 上传 GitHub 前检查
+## Pre-Commit Checklist
 
-`.gitignore` 已排除以下本地文件：
+`.gitignore` already excludes the following local files:
 
 - `config.yaml`
 - `发货/*.xlsx`
@@ -112,4 +123,8 @@ python -m unittest discover -s tests
 - `debug_artifacts/`
 - `__pycache__/`
 
-不要把真实账号密码、客户数据或调试截图提交到仓库。
+Do not commit real credentials, customer data, or debug screenshots to the repository.
+
+---
+
+**Language Versions:** [中文](README.zh-CN.md) | [English](README.md)
