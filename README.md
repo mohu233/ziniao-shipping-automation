@@ -11,6 +11,7 @@
 ## 项目文件
 
 - `ziniao_login.py`：主程序、紫鸟 WebDriver 客户端和刷仓库流程。
+- `shipping_documents.py`：根据同一份发货表输出报关单和跨境通 SKU 推送文件。
 - `western_remote_warehouses.json`：需要避开的偏远仓库编码配置。
 - `requirements.txt`：Python 依赖。
 - `config.example.yaml`：配置模板，上传 GitHub 时不要提交真实 `config.yaml`。
@@ -67,6 +68,33 @@ G = 1 2
 packing = {"1": 44, "2": 15}
 ```
 
+## 输出报关单
+
+将本地四联报关模板放到 `报关文件/原件.xls`，发货表的 L-Q 列需依次填写重量、材质、成本、毛重、品名和工艺。以海运为例：
+
+```powershell
+python shipping_documents.py customs --mode sea
+```
+
+默认输出到 `报关文件/输出报关单.xls`，包含报关单、发票、箱单和合同。空运使用 `--mode air`；模板、输出路径以及 HSCode、品牌、电商企业等字段均可通过 `--help` 中的参数调整。
+
+## 输出推送文件
+
+将跨境通 SKU 导入模板放到 `推送文件/原件.xlsx`，并准备 `推送文件/索引表.xlsx`。索引表第一、二列分别为 SKU 和 FNSKU，首行为表头。以海运为例：
+
+```powershell
+python shipping_documents.py push --mode sea
+```
+
+默认输出到 `推送文件/output.xlsx`。程序会先检查本次货件的每个 SKU 都存在对应 FNSKU，再填写母 SKU、申报要素、重量、成本、企业和站点信息。
+
+查看两个命令的全部路径及业务参数：
+
+```powershell
+python shipping_documents.py customs --help
+python shipping_documents.py push --help
+```
+
 ## 测试
 
 ```powershell
@@ -79,6 +107,8 @@ python -m unittest discover -s tests
 
 - `config.yaml`
 - `发货/*.xlsx`
+- `报关文件/*.xls*`
+- `推送文件/*.xls*`
 - `debug_artifacts/`
 - `__pycache__/`
 

@@ -512,8 +512,14 @@ def _parse_shipment_mode(worksheet, mode_key: str) -> list[dict[str, Any]]:
 
         quantity_cell = worksheet.cell(row_number, quantity_column)
         box_cell = worksheet.cell(row_number, box_column)
-        quantities = _integer_tokens(quantity_cell.value, quantity_cell.coordinate)
-        box_numbers = _integer_tokens(box_cell.value, box_cell.coordinate)
+        quantity_coordinate = getattr(
+            quantity_cell, "coordinate", f"R{row_number}C{quantity_column}"
+        )
+        box_coordinate = getattr(
+            box_cell, "coordinate", f"R{row_number}C{box_column}"
+        )
+        quantities = _integer_tokens(quantity_cell.value, quantity_coordinate)
+        box_numbers = _integer_tokens(box_cell.value, box_coordinate)
         if not quantities and not box_numbers:
             continue
         if not quantities or not box_numbers:
@@ -591,6 +597,19 @@ def load_shipment_options(
         if mode_key in errors:
             raise errors[mode_key]
     return options
+
+
+def load_shipment_mode(
+    workbook_path: str | os.PathLike[str],
+    mode_key: str,
+) -> list[dict[str, Any]]:
+    """Read one shipment mode without requiring the other mode to be populated."""
+    if mode_key not in SHIPMENT_MODES:
+        raise ValueError(f"未知运输方式：{mode_key!r}")
+    options, errors = _load_shipment_mode_results(workbook_path)
+    if mode_key in errors:
+        raise errors[mode_key]
+    return options[mode_key]
 
 
 def shipment_totals(shipment_data: list[dict[str, Any]]) -> tuple[int, int]:
