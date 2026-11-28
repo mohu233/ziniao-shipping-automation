@@ -2,6 +2,8 @@
 
 [中文](README.zh-CN.md) | **English**
 
+**Version 11.28.14**
+
 ZiNiao WebDriver automation script designed to streamline Amazon shipping workflows. The script connects to the ZiNiao client, opens store browsers, and automates the shipping process based on shipping Excel spreadsheets. It intelligently handles cases where remote/isolated warehouses need to be avoided.
 
 ## Latest Updates
@@ -9,6 +11,23 @@ ZiNiao WebDriver automation script designed to streamline Amazon shipping workfl
 - Support for shipments with more than 10 boxes: automatically downloads Amazon packing templates, fills quantities and box specifications by SKU and box number, and uploads the completed Excel.
 - Pre-upload validation of template SKUs, expected quantities, total boxes, and per-box quantities to prevent data entry errors.
 - Enhanced multi-page SKU handling, ZiNiao Selenium session reconnection, page wait strategies, and process recovery capabilities.
+
+## Batch workflow 001–006
+
+Run each numbered script directly in your IDE. `001刷仓库.py` reads `发货/发货.xlsx` and asks for the shipping mode. The following steps use the current batch and its saved Amazon result.
+
+| Step | Output or action |
+| --- | --- |
+| `001刷仓库.py` | Create the Amazon FBA shipment and record the FBA and STA IDs, destination, carton labels, and tracking reference when available. |
+| `002输出报关单.py` | Generate the customs workbook with one line item per parent SKU and write the serial mapping. |
+| `003输出上传文件.py` | Build the SKU import workbook for the current batch. |
+| `004获取领星装箱单.py` | Synchronize the STA in Lingxing and download and verify the carton list. |
+| `005跨境通.py` | Import SKUs, align declaration items to the customs order, and save and reopen the KJTong shipment for verification. The arrival port is optional. |
+| `006物流下单.py` | Fill the carrier's sea freight workbook with the PO, receiving address, and carton-level data for local review and upload. |
+
+Supply your own `索引表.xlsx`, `报关文件/原件.xls`, `推送文件/原件.xlsx`, and `物流下单/原件.xlsx`. The logistics workbook expects the carrier template with its address book and original WPS cell image. The generated `物流下单_<FBA>.xlsx` is saved in the current batch directory. If the Amazon result lacks the PO, record the verified reference in the batch's `物流下单资料.json` as `{"FBAEXAMPLE": {"reference_id": "REF12345"}}`, using the actual FBA number and reference.
+
+Steps 004 and 005 use installed Google Chrome. Put your optional Lingxing and KJTong credentials in your local `config.yaml`. Set `LINGXING_STORE_NAME` to the exact shop name when STA synchronization is needed. `ZINIAO_STORE_NAME` and `ZINIAO_STORE_DOWNLOAD_DIR` can override the ZiNiao shop and its download directory.
 
 ## Project Files
 

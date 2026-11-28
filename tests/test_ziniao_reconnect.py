@@ -21,6 +21,10 @@ class FakeDriver:
     def current_window_handle(self):
         return "inventory-tab"
 
+    @property
+    def window_handles(self):
+        return [self.current_window_handle]
+
     def execute_script(self, script):
         return "complete"
 

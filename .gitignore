@@ -7,16 +7,17 @@ venv/
 env/
 
 config.yaml
+网页登录配置.yaml
+.shipment-browser/
+.idea/
 debug_artifacts/
-发货/*.xlsx
-发货/*.xls
-发货/*.xlsm
-报关文件/*.xls
-报关文件/*.xlsx
-报关文件/*.xlsm
-推送文件/*.xls
-推送文件/*.xlsx
-推送文件/*.xlsm
+last_real_run.*
+发货/批次/
+发货/货件结果/
+outputs/
+*.xls
+*.xlsx
+*.xlsm
 
 .pytest_cache/
 .coverage

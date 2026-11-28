@@ -6,19 +6,25 @@ starts a store browser, and attaches Selenium to its debugging port.
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 import platform
+import random
 import re
+import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import traceback
 import uuid
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qs, parse_qsl, unquote, urlsplit
 
 import requests
 
@@ -381,13 +387,9 @@ class ZiNiaoClient:
                 candidate.get(url)
                 handle = candidate.current_window_handle
                 candidate.execute_script("return document.readyState")
-                try:
-                    tab_count: int | str = len(candidate.window_handles)
-                except AttributeError:
-                    tab_count = "unknown"
                 lifecycle_debug(
                     f"Selenium 会话可用：第 {attempt} 次，窗口={handle}，"
-                    f"标签页数={tab_count}，"
+                    f"标签页数={len(candidate.window_handles)}，"
                     f"耗时={time.monotonic() - attempt_started_at:.2f}秒"
                 )
                 return candidate, handle
@@ -429,6 +431,12 @@ def load_config(path: str | os.PathLike[str] = "config.yaml") -> ZiNiaoConfig:
 
 
 SHIPMENT_WORKBOOK_FILE = Path(__file__).with_name("发货") / "发货.xlsx"
+SHIPMENT_RESULTS_DIR = SHIPMENT_WORKBOOK_FILE.parent / "货件结果"
+ZINIAO_STORE_NAME = os.getenv("ZINIAO_STORE_NAME") or "CH亚马逊-杭杭"
+AMAZON_STORE_DOWNLOAD_DIR = (
+    Path(os.getenv("APPDATA") or Path.home() / "AppData" / "Roaming")
+    / "ziniaobrowserdatas" / "ziniao browser" / ZINIAO_STORE_NAME
+)
 SHIPMENT_MODES = {
     "air": {
         "label": "空运",
@@ -492,12 +500,15 @@ def _find_shipment_worksheet(workbook):
             return worksheet
     sheet_names = ", ".join(workbook.sheetnames)
     raise ValueError(
-        "发货表中找不到标题为 B=SKU、F/I=实际装箱、G/J=箱子编号的工作表；"
-        f"当前工作表：{sheet_names}"
+        "找不到有效发货工作表。扫码表需包含 SKU、FNSKU、实际总数量或总数量、装箱数量、箱子编号。"
+        "旧发货表需包含 B=SKU、F/I=实际装箱、G/J=箱子编号。"
+        f"文件中的工作表：{sheet_names}"
     )
 
 
 def _parse_shipment_mode(worksheet, mode_key: str) -> list[dict[str, Any]]:
+    from openpyxl.utils import get_column_letter
+
     mode = SHIPMENT_MODES[mode_key]
     quantity_column = int(mode["quantity_column"])
     box_column = int(mode["box_column"])
@@ -512,14 +523,13 @@ def _parse_shipment_mode(worksheet, mode_key: str) -> list[dict[str, Any]]:
 
         quantity_cell = worksheet.cell(row_number, quantity_column)
         box_cell = worksheet.cell(row_number, box_column)
-        quantity_coordinate = getattr(
-            quantity_cell, "coordinate", f"R{row_number}C{quantity_column}"
-        )
-        box_coordinate = getattr(
-            box_cell, "coordinate", f"R{row_number}C{box_column}"
-        )
-        quantities = _integer_tokens(quantity_cell.value, quantity_coordinate)
-        box_numbers = _integer_tokens(box_cell.value, box_coordinate)
+        # ReadOnlyWorksheet returns an EmptyCell for cells that have no XML
+        # record. EmptyCell has ``value`` but no ``coordinate`` attribute, so
+        # construct the references from the known row/column positions.
+        quantity_name = f"{get_column_letter(quantity_column)}{row_number}"
+        box_name = f"{get_column_letter(box_column)}{row_number}"
+        quantities = _integer_tokens(quantity_cell.value, quantity_name)
+        box_numbers = _integer_tokens(box_cell.value, box_name)
         if not quantities and not box_numbers:
             continue
         if not quantities or not box_numbers:
@@ -561,10 +571,140 @@ def _parse_shipment_mode(worksheet, mode_key: str) -> list[dict[str, Any]]:
     return shipments
 
 
-def _load_shipment_mode_results(
+SCAN_PACKING_HEADERS = ("SKU", "FNSKU", "装箱数量", "箱子编号")
+SCAN_TOTAL_HEADERS = ("实际总数量", "总数量")
+SCAN_SEAL_HEADERS = ("箱重(kg)", "箱规(cm)", "封箱状态")
+
+
+def _find_scan_packing_worksheet(workbook):
+    matches = []
+    for worksheet in workbook.worksheets:
+        row = next(worksheet.iter_rows(max_row=1, values_only=True), ())
+        headers = [_normalized_cell_text(value).lstrip("\ufeff") for value in row]
+        if not all(header in headers for header in SCAN_PACKING_HEADERS):
+            continue
+        totals = [header for header in SCAN_TOTAL_HEADERS if header in headers]
+        if not totals:
+            continue
+        fields = (*SCAN_PACKING_HEADERS, *totals)
+        if len(totals) != 1 or any(headers.count(field) != 1 for field in fields):
+            raise ValueError(f"扫码装箱工作表 {worksheet.title!r} 的表头有重复或多个总数量列")
+        columns = {field: headers.index(field) for field in fields}
+        folded_headers = [header.casefold() for header in headers]
+        if any(field.casefold() in folded_headers for field in (*SCAN_SEAL_HEADERS, "封箱时间")):
+            invalid_fields = [
+                field for field in SCAN_SEAL_HEADERS if folded_headers.count(field.casefold()) != 1
+            ]
+            if invalid_fields:
+                names = "、".join(invalid_fields)
+                raise ValueError(f"扫码装箱工作表 {worksheet.title!r} 的封箱列缺失或重复：{names}")
+            columns.update({field: folded_headers.index(field.casefold()) for field in SCAN_SEAL_HEADERS})
+        matches.append((worksheet, columns, totals[0]))
+    if len(matches) > 1:
+        sheets = "、".join(worksheet.title for worksheet, _, _ in matches)
+        raise ValueError(f"找到多个扫码装箱工作表：{sheets}。请使用只包含本批装箱数据的导出文件。")
+    return matches[0] if matches else None
+
+
+def _positive_scan_measurement(value: str, location: str) -> Decimal:
+    try:
+        number = Decimal(value)
+    except InvalidOperation as error:
+        raise ValueError(f"{location} 必须是大于 0 的有限数值，当前：{value!r}") from error
+    if not number.is_finite() or number <= 0:
+        raise ValueError(f"{location} 必须是大于 0 的有限数值，当前：{value!r}")
+    return number
+
+
+def _validate_scan_seals(cells, boxes, location, carton_measurements) -> None:
+    tokens = {
+        field: [] if cells[field] is None else str(cells[field]).split()
+        for field in SCAN_SEAL_HEADERS
+    }
+    for field, values in tokens.items():
+        if len(values) != len(boxes):
+            raise ValueError(f"{location} 有 {len(boxes)} 个箱号，{field} 有 {len(values)} 项，须与箱号一一对应")
+    for box, weight, dimensions, state in zip(boxes, *(tokens[field] for field in SCAN_SEAL_HEADERS)):
+        carton = f"{location} 箱号 {box!r}"
+        if state != "已封箱":
+            raise ValueError(f"{carton} 必须已封箱，当前封箱状态：{state!r}")
+        box_weight = _positive_scan_measurement(weight, f"{carton} 箱重(kg)")
+        sides = re.split(r"[xX×]", dimensions)
+        if len(sides) != 3:
+            raise ValueError(f"{carton} 箱规(cm) 须包含长、宽、高，当前：{dimensions!r}")
+        box_dimensions = tuple(
+            _positive_scan_measurement(side, f"{carton} 箱规(cm)的{axis}")
+            for side, axis in zip(sides, ("长", "宽", "高"))
+        )
+        measurements = (box_weight, box_dimensions)
+        if carton_measurements.setdefault(box, measurements) != measurements:
+            raise ValueError(f"{carton} 的箱重或长宽高与其他行不一致")
+
+
+class _ScannedShipmentItems(list):
+    def __init__(self, items, carton_measurements):
+        super().__init__(items)
+        self.carton_measurements = carton_measurements
+
+
+def _parse_scan_packing(worksheet, columns, total_header):
+    shipments = []
+    seen_skus = set()
+    seen_fnskus = set()
+    used_boxes = {}
+    carton_measurements = {}
+    for row_number, row in enumerate(worksheet.iter_rows(min_row=2, values_only=True), 2):
+        cells = {name: row[index] if index < len(row) else None for name, index in columns.items()}
+        sku = _normalized_cell_text(cells["SKU"])
+        fnsku = _normalized_cell_text(cells["FNSKU"])
+        location = f"扫码装箱表第 {row_number} 行 SKU {sku!r}"
+        quantities = _integer_tokens(cells["装箱数量"], f"{location} 装箱数量")
+        box_value = cells["箱子编号"]
+        boxes = str(box_value).split() if box_value is not None else []
+        totals = _integer_tokens(cells[total_header], f"{location} {total_header}")
+        if not quantities and not boxes and (not totals or totals == [0]):
+            continue
+        if len(totals) != 1 or totals[0] <= 0:
+            raise ValueError(f"{location} 需要填写一个大于 0 的{total_header}")
+        if not sku or not fnsku:
+            raise ValueError(f"{location} 有实装数量，SKU 和 FNSKU 必须齐全")
+        if len(quantities) != len(boxes) or not boxes:
+            raise ValueError(f"{location} 有 {len(quantities)} 个装箱数量、{len(boxes)} 个箱号")
+        if any(quantity <= 0 for quantity in quantities) or sum(quantities) != totals[0]:
+            raise ValueError(f"{location} 的装箱数量须为正整数且合计等于{total_header} {totals[0]}")
+        if len(set(boxes)) != len(boxes):
+            raise ValueError(f"{location} 有重复箱号")
+        if sku in seen_skus or fnsku in seen_fnskus:
+            raise ValueError(f"{location} 出现重复 SKU 或 FNSKU {fnsku!r}")
+        if "封箱状态" in columns:
+            _validate_scan_seals(cells, boxes, location, carton_measurements)
+
+        shipments.append({
+            "SKU": sku,
+            "FNSKU": fnsku,
+            "total": totals[0],
+            "packing": dict(zip(boxes, quantities)),
+        })
+        seen_skus.add(sku)
+        seen_fnskus.add(fnsku)
+        for box in boxes:
+            used_boxes.setdefault(box, None)
+
+    if not shipments:
+        raise ValueError("扫码装箱表中没有实装商品")
+    box_order = list(used_boxes)
+    if all(re.fullmatch(r"[0-9]+", box) for box in box_order):
+        box_order.sort(key=int)
+    box_map = {box: str(number) for number, box in enumerate(box_order, 1)}
+    for item in shipments:
+        item["packing"] = {box_map[box]: quantity for box, quantity in item["packing"].items()}
+    measurements = {box_map[box]: dimensions for box, dimensions in carton_measurements.items()}
+    return _ScannedShipmentItems(shipments, measurements), box_map
+
+
+def _read_shipment_workbook(
     workbook_path: str | os.PathLike[str] = SHIPMENT_WORKBOOK_FILE,
-) -> tuple[dict[str, list[dict[str, Any]]], dict[str, ValueError]]:
-    """Read each shipment mode independently so one bad mode cannot hide another."""
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, ValueError], dict[str, str] | None]:
     from openpyxl import load_workbook
 
     path = Path(workbook_path)
@@ -575,6 +715,10 @@ def _load_shipment_mode_results(
     except Exception as error:
         raise RuntimeError(f"无法读取发货表：{path}") from error
     try:
+        scan_sheet = _find_scan_packing_worksheet(workbook)
+        if scan_sheet:
+            shipments, box_map = _parse_scan_packing(*scan_sheet)
+            return {mode: shipments for mode in SHIPMENT_MODES}, {}, box_map
         worksheet = _find_shipment_worksheet(workbook)
         options = {}
         errors = {}
@@ -583,20 +727,16 @@ def _load_shipment_mode_results(
                 options[mode_key] = _parse_shipment_mode(worksheet, mode_key)
             except ValueError as error:
                 errors[mode_key] = error
-        return options, errors
+        return options, errors, None
     finally:
         workbook.close()
 
 
-def load_shipment_options(
+def _load_shipment_mode_results(
     workbook_path: str | os.PathLike[str] = SHIPMENT_WORKBOOK_FILE,
-) -> dict[str, list[dict[str, Any]]]:
-    """Read and strictly validate both shipment modes."""
-    options, errors = _load_shipment_mode_results(workbook_path)
-    for mode_key in SHIPMENT_MODES:
-        if mode_key in errors:
-            raise errors[mode_key]
-    return options
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, ValueError]]:
+    options, errors, _ = _read_shipment_workbook(workbook_path)
+    return options, errors
 
 
 def load_shipment_mode(
@@ -612,6 +752,17 @@ def load_shipment_mode(
     return options[mode_key]
 
 
+def load_shipment_options(
+    workbook_path: str | os.PathLike[str] = SHIPMENT_WORKBOOK_FILE,
+) -> dict[str, list[dict[str, Any]]]:
+    """Read and strictly validate both shipment modes."""
+    options, errors = _load_shipment_mode_results(workbook_path)
+    for mode_key in SHIPMENT_MODES:
+        if mode_key in errors:
+            raise errors[mode_key]
+    return options
+
+
 def shipment_totals(shipment_data: list[dict[str, Any]]) -> tuple[int, int]:
     units = sum(int(item["total"]) for item in shipment_data)
     boxes = max(
@@ -624,39 +775,66 @@ def shipment_totals(shipment_data: list[dict[str, Any]]) -> tuple[int, int]:
 
 def choose_shipment_from_workbook(
     workbook_path: str | os.PathLike[str] = SHIPMENT_WORKBOOK_FILE,
+    *,
+    mode: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
+    mode_key, selected, _ = _select_shipment(workbook_path, mode=mode)
+    return str(SHIPMENT_MODES[mode_key]["label"]), selected
+
+
+def _select_shipment(workbook_path, *, mode, offer_preview=False):
     """Prompt for air or sea freight before any ZiNiao process is started."""
-    options, errors = _load_shipment_mode_results(workbook_path)
+    from shipment_ide import read_input
+
+    preview = False
+    options, errors, box_map = _read_shipment_workbook(workbook_path)
     print(f"已读取发货表：{Path(workbook_path)}")
-    print("请选择本次要创建的货件：")
-    for index, mode_key in enumerate(SHIPMENT_MODES, start=1):
-        label = SHIPMENT_MODES[mode_key]["label"]
-        if mode_key in options:
-            items = options[mode_key]
-            units, boxes = shipment_totals(items)
-            print(f"  {index}. {label}：{len(items)} 个 SKU，{units} 件，{boxes} 箱")
-        else:
-            print(f"  {index}. {label}：不可用（{errors[mode_key]}）")
+    if box_map is not None:
+        print("已识别扫码装箱表。空运或海运使用所选这一票的实装数据。")
+        if any(original != amazon for original, amazon in box_map.items()):
+            mapping = "，".join(f"{original} → {amazon}" for original, amazon in box_map.items())
+            print(f"扫码箱号 → 装箱表箱号：{mapping}")
+    elif mode is None:
+        print("请选择本次要创建的货件：")
+        for index, mode_key in enumerate(SHIPMENT_MODES, start=1):
+            label = SHIPMENT_MODES[mode_key]["label"]
+            if mode_key in options:
+                items = options[mode_key]
+                units, boxes = shipment_totals(items)
+                print(f"  {index}. {label}：{len(items)} 个 SKU，{units} 件，{boxes} 箱")
+            else:
+                print(f"  {index}. {label}：不可用（{errors[mode_key]}）")
 
     if not options:
         details = "；".join(str(errors[key]) for key in SHIPMENT_MODES)
         raise ValueError(f"空运和海运数据都不可用：{details}")
 
-    alias_to_mode = {
-        str(alias).strip().lower(): mode_key
-        for mode_key, mode in SHIPMENT_MODES.items()
-        for alias in mode["aliases"]
-    }
-    while True:
-        choice = input("输入 1 创建空运货件，输入 2 创建海运货件：").strip().lower()
-        mode_key = alias_to_mode.get(choice)
-        if not mode_key:
-            print("输入无效，请输入 1 或 2。")
-            continue
-        if mode_key not in options:
-            print(f"{SHIPMENT_MODES[mode_key]['label']}数据不可用：{errors[mode_key]}")
-            continue
-        break
+    if mode is not None:
+        if mode not in SHIPMENT_MODES:
+            raise ValueError(f"运输方式无效：{mode}")
+        if mode in errors:
+            raise errors[mode]
+        mode_key = mode
+    else:
+        alias_to_mode = {
+            alias: key for key, settings in SHIPMENT_MODES.items() for alias in settings["aliases"]
+        }
+        while True:
+            prompt = "输入 1 选空运，2 选海运，Q 退出："
+            if offer_preview and not preview:
+                prompt = "输入 1 创建空运货件，2 创建海运货件，3 只校验装箱数据，Q 退出："
+            choice = read_input(prompt).lower()
+            if offer_preview and not preview and choice == "3":
+                preview = True
+                continue
+            mode_key = alias_to_mode.get(choice)
+            if not mode_key:
+                print("输入无效，请按提示选择。")
+                continue
+            if mode_key not in options:
+                print(f"{SHIPMENT_MODES[mode_key]['label']}数据不可用：{errors[mode_key]}")
+                continue
+            break
 
     label = str(SHIPMENT_MODES[mode_key]["label"])
     selected = options[mode_key]
@@ -665,10 +843,385 @@ def choose_shipment_from_workbook(
     for item in selected:
         packing = json.dumps(item["packing"], ensure_ascii=False)
         print(f"  {item['SKU']} | 总数 {item['total']} | 装箱 {packing}")
-    return label, selected
+    return mode_key, selected, preview
 
 
+STA_WORKFLOW_ID_SELECTOR = "[data-testid='workflow-summary-workflow-id']"
+CONFIRMED_SHIPMENTS_SELECTOR = "[data-testid='print-labels-body-div'] [data-testid='shipment-summary']"
+STA_WORKFLOW_ID_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_-])wf[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
 
+
+def read_sta_workflow_id(driver) -> str:
+    """Read the unique, visible Amazon Send to Amazon workflow ID."""
+    from selenium.webdriver.common.by import By
+
+    workflow_ids = {
+        match.lower()
+        for element in driver.find_elements(By.CSS_SELECTOR, STA_WORKFLOW_ID_SELECTOR)
+        if element.is_displayed()
+        for match in STA_WORKFLOW_ID_PATTERN.findall(element.text)
+    }
+    return next(iter(workflow_ids)) if len(workflow_ids) == 1 else ""
+
+
+def read_sta_draft_summary(driver) -> dict[str, str | None]:
+    """Read the workflow ID and Amazon's displayed timestamps from its footer."""
+    from selenium.webdriver.common.by import By
+
+    workflow_id = read_sta_workflow_id(driver)
+    summary = {
+        "sta_workflow_id": workflow_id or None,
+        "created_at": None,
+        "last_modified_at": None,
+    }
+    if not workflow_id:
+        return summary
+
+    fields = {
+        "创建日期": "created_at",
+        "最后修改日期": "last_modified_at",
+        "creation date": "created_at",
+        "last modified date": "last_modified_at",
+    }
+    dates = {key: set() for key in fields.values()}
+    for footer in driver.find_elements(By.CSS_SELECTOR, "[data-testid='container-footer']"):
+        if read_sta_workflow_id(footer) != workflow_id:
+            continue
+        for detail in footer.find_elements(By.CSS_SELECTOR, "span.detail-title"):
+            label = re.split(r"[：:]", detail.text, maxsplit=1)[0].strip().casefold()
+            if label not in fields:
+                continue
+            for value in detail.find_elements(By.CSS_SELECTOR, "span.created-updated-date"):
+                if value.is_displayed() and (timestamp := value.text.strip()):
+                    dates[fields[label]].add(timestamp)
+    for key, values in dates.items():
+        if len(values) == 1:
+            summary[key] = next(iter(values))
+    return summary
+
+
+def read_west_minimum_split(driver) -> dict[str, Any] | None:
+    """Read the shipment count and destinations from the same West option."""
+    from selenium.webdriver.common.by import By
+
+    for row in driver.find_elements(By.CSS_SELECTOR, "kat-table-row.placement-list-view-table__data-row"):
+        if not row.is_displayed():
+            continue
+        labels = row.find_elements(By.CSS_SELECTOR, "[data-testid='placement-list-view-plan-option']")
+        if not any(
+            (label.get_attribute("text") or label.text).strip().casefold()
+            in {"最小拆分", "minimal shipment splits"}
+            for label in labels
+        ):
+            continue
+        regions = row.find_elements(By.CSS_SELECTOR, "[data-testid='plan-option-region-location']")
+        if not any(re.search(r"\bWest\b|西部", region.text, re.I) for region in regions):
+            continue
+
+        destinations = row.find_elements(By.CSS_SELECTOR, "[data-testid='destination-nodes']")
+        destination_text = " ".join(node.text.strip() for node in destinations).lstrip(",， ")
+        codes = list(dict.fromkeys(re.findall(
+            r"(?<![A-Z0-9])[A-Z]{3}\d(?![A-Z0-9])", destination_text.upper()
+        )))
+        if not codes:
+            continue
+        counts = set()
+        for destination in destinations:
+            for sibling in destination.find_elements(By.XPATH, "preceding-sibling::span[1]"):
+                match = re.fullmatch(r"(\d+)\s*(?:个货件|shipments?)", sibling.text.strip(), re.I)
+                if match:
+                    counts.add(int(match[1]))
+        return {
+            "shipment_count": next(iter(counts)) if len(counts) == 1 else None,
+            "warehouse_codes": codes,
+            "destination": destination_text,
+        }
+    return None
+
+
+def record_sta_draft(
+    driver, placement: dict[str, Any], output_dir: Path = SHIPMENT_RESULTS_DIR
+) -> Path | None:
+    summary = read_sta_draft_summary(driver)
+    workflow_id = summary["sta_workflow_id"]
+    unavailable = "页面未显示"
+    print("第一步完成，亚马逊 STA 草稿")
+    print(f"工作流程编号：{workflow_id or unavailable}")
+    print(f"创建日期：{summary['created_at'] or unavailable}")
+    print(f"最后修改日期：{summary['last_modified_at'] or unavailable}")
+    count = placement["shipment_count"]
+    count_text = f"{count} 个货件" if count is not None else "货件数未显示"
+    print(f"西部最小拆分：{count_text}，{placement['destination']}")
+    if not workflow_id:
+        return None
+
+    path = output_dir / f"STA草稿_{workflow_id}.json"
+    temporary_path = None
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output_dir, suffix=".tmp", delete=False
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            json.dump({**summary, "west_minimum_split": placement}, temporary, ensure_ascii=False, indent=2)
+            temporary.write("\n")
+        temporary_path.replace(path)
+    except OSError as error:
+        print(f"STA 草稿记录保存失败：{error}")
+        return None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    print(f"已保存 STA 草稿记录：{path}")
+    return path
+
+
+def read_confirmed_shipments(driver) -> list[tuple[str, str, str]]:
+    """Read the confirmed FBA shipments rendered in the label-printing step."""
+    from selenium.webdriver.common.by import By
+
+    summaries = driver.find_elements(By.CSS_SELECTOR, CONFIRMED_SHIPMENTS_SELECTOR)
+    shipments = []
+    seen_ids = set()
+    for summary in summaries:
+        if not summary.is_displayed():
+            return []
+        fields = []
+        for selector in (
+            "[data-testid='shipment-id'] strong",
+            "[data-testid='shipment-name'] strong",
+            "[data-testid='send-to-address']",
+        ):
+            matches = summary.find_elements(By.CSS_SELECTOR, selector)
+            if len(matches) != 1:
+                return []
+            fields.append(" ".join(matches[0].text.split()))
+        shipment_id, name, address = fields
+        address = re.sub(r"^(?:收货地址|送货地址|Ship to|Delivery address)\s*[:：]\s*", "", address, flags=re.I)
+        if not re.fullmatch(r"FBA[A-Z0-9]+", shipment_id) or not name or not address:
+            return []
+        if shipment_id in seen_ids:
+            return []
+        shipments.append((shipment_id, name, address))
+        seen_ids.add(shipment_id)
+    return shipments
+
+
+def save_confirmed_shipments(
+    shipments: list[tuple[str, str, str]],
+    output_dir: Path = SHIPMENT_RESULTS_DIR,
+    *,
+    sta_workflow_id: str | None = None,
+    tracking_numbers: dict[str, str] | None = None,
+) -> Path:
+    from openpyxl import Workbook
+
+    if not shipments:
+        raise ValueError("确认页没有可导出的 FBA 货件")
+    if sta_workflow_id is not None and not STA_WORKFLOW_ID_PATTERN.fullmatch(sta_workflow_id):
+        raise ValueError(f"无效的 STA 任务号：{sta_workflow_id!r}")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / f"FBA货件_{shipments[0][0]}.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "FBA货件"
+    headers = ["FBA号", "货件名称", "地址"]
+    if sta_workflow_id:
+        headers.append("STA任务号")
+    if tracking_numbers is not None:
+        headers.append("货件追踪编号")
+    sheet.append(headers)
+    for shipment in shipments:
+        row = list(shipment)
+        if sta_workflow_id:
+            row.append(sta_workflow_id)
+        if tracking_numbers is not None:
+            row.append(tracking_numbers.get(shipment[0]))
+        sheet.append(row)
+        for cell in sheet[sheet.max_row]:
+            cell.data_type = "s"
+    sheet.freeze_panes = "A2"
+    for column, width in (("A", 22), ("B", 45), ("C", 100)):
+        sheet.column_dimensions[column].width = width
+    if sta_workflow_id:
+        sheet.column_dimensions["D"].width = 44
+    if tracking_numbers is not None:
+        sheet.column_dimensions["E" if sta_workflow_id else "D"].width = 22
+
+    with tempfile.NamedTemporaryFile(dir=output_dir, suffix=".xlsx", delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        workbook.save(temporary_path)
+        temporary_path.replace(path)
+    finally:
+        workbook.close()
+        temporary_path.unlink(missing_ok=True)
+    return path
+
+
+def read_shipment_tracking_numbers(driver) -> dict[str, str]:
+    from selenium.webdriver.common.by import By
+
+    numbers = {}
+    for summary in driver.find_elements(By.CSS_SELECTOR, CONFIRMED_SHIPMENTS_SELECTOR):
+        if not summary.is_displayed():
+            continue
+        ids = summary.find_elements(By.CSS_SELECTOR, "[data-testid='shipment-id'] strong")
+        values = summary.find_elements(By.CSS_SELECTOR, "[data-testid='purchase-order-id'] strong")
+        if len(ids) == len(values) == 1:
+            shipment_id, value = ids[0].text.strip(), values[0].text.strip()
+            if re.fullmatch(r"FBA[A-Z0-9]+", shipment_id) and re.fullmatch(r"[A-Z0-9]{5,}(?:-[A-Z0-9]+)*", value):
+                numbers[shipment_id] = value
+    return numbers
+
+
+def wait_for_tracking_numbers(driver, shipments, sta_workflow_id, refresh_seconds=180, *, on_saved=None):
+    """Keep Step 3 open while Amazon assigns shipment reference numbers."""
+    from selenium.common.exceptions import StaleElementReferenceException
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    expected = {shipment[0] for shipment in shipments}
+    window = driver.current_window_handle
+    original_url = driver.current_url
+    numbers = {}
+
+    def same_workflow(d):
+        return (
+            read_sta_workflow_id(d) == sta_workflow_id
+            and {shipment[0] for shipment in read_confirmed_shipments(d)} == expected
+        )
+
+    while True:
+        if driver.current_window_handle != window or driver.current_url != original_url:
+            raise RuntimeError("已离开原货件标签页，暂停刷新")
+        WebDriverWait(
+            driver, 30, ignored_exceptions=(StaleElementReferenceException,)
+        ).until(same_workflow, "无法核实刷新后的 STA 和 FBA 号")
+        found = {key: value for key, value in read_shipment_tracking_numbers(driver).items() if key in expected}
+        if found and found != numbers:
+            path = save_confirmed_shipments(
+                shipments, sta_workflow_id=sta_workflow_id, tracking_numbers=found
+            )
+            if on_saved:
+                on_saved(path)
+            for shipment_id, value in found.items():
+                if numbers.get(shipment_id) != value:
+                    print(f"{shipment_id} | 货件追踪编号：{value}", flush=True)
+            print(f"已更新货件结果：{path}", flush=True)
+        numbers = found
+        if numbers.keys() == expected:
+            return numbers
+        print(f"等待货件追踪编号：{len(numbers)}/{len(expected)}，{refresh_seconds:g} 秒后刷新", flush=True)
+        time.sleep(refresh_seconds)
+        if driver.current_window_handle != window or driver.current_url != original_url:
+            raise RuntimeError("已离开原货件标签页，暂停刷新")
+        driver.refresh()
+
+
+def download_amazon_box_labels(driver, shipment_id, output_dir=SHIPMENT_RESULTS_DIR):
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    if not re.fullmatch(r"FBA[A-Z0-9]+", shipment_id):
+        raise ValueError(f"无效的货件编号：{shipment_id}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    destination = output_dir / f"FBA箱标_{shipment_id}.pdf"
+    if destination.is_file() and destination.read_bytes().startswith(b"%PDF-"):
+        return destination
+
+    downloads = Path(os.getenv("ZINIAO_STORE_DOWNLOAD_DIR", str(AMAZON_STORE_DOWNLOAD_DIR)))
+    if not downloads.is_dir():
+        raise FileNotFoundError(f"紫鸟下载目录不存在：{downloads}")
+    expected_name = re.compile(rf"{re.escape(shipment_id)}(?:-\d{{13}})?(?: \(\d+\))?\.pdf", re.I)
+    before = {
+        path.name: path.stat().st_mtime_ns
+        for path in downloads.glob(f"{shipment_id}*.pdf") if expected_name.fullmatch(path.name)
+    }
+    locate_tile = """
+        const tiles = [...document.querySelectorAll("[data-testid='print-labels-body-div'] .shipment-module")];
+        const matches = tiles.filter(tile =>
+            tile.querySelector("[data-testid='shipment-id'] strong")?.innerText.trim() === arguments[0]);
+        return matches.length === 1 ? matches[0] : null;
+    """
+    tile = WebDriverWait(driver, 30).until(lambda d: d.execute_script(locate_tile, shipment_id))
+    format_value = "PackageLabel_Thermal_NonPCP"
+    driver.execute_script("""
+        const dropdown = arguments[0].querySelector("[data-testid='print-label-dropdown']");
+        if (dropdown?.getAttribute("value") !== arguments[1])
+            dropdown?.shadowRoot?.querySelector("[part='dropdown-header']")?.click();
+    """, tile, format_value)
+
+    def select_or_verify_format(d):
+        return d.execute_script("""
+            const dropdown = arguments[0].querySelector("[data-testid='print-label-dropdown']");
+            if (dropdown?.getAttribute("value") === arguments[1]) return true;
+            const option = dropdown?.shadowRoot?.querySelector("kat-option[value='" + arguments[1] + "']");
+            if (option?.getClientRects().length) option.click();
+            return false;
+        """, tile, format_value)
+
+    WebDriverWait(driver, 20).until(select_or_verify_format, f"{shipment_id} 的热敏箱标规格未生效")
+    printed = driver.execute_script("""
+        const selector = "kat-button[data-testid='print-box-labels-button']";
+        const button = arguments[0].querySelector(selector)?.shadowRoot?.querySelector("button:not(:disabled)");
+        if (!button) return false;
+        button.scrollIntoView({block:'center'});
+        button.click();
+        return true;
+    """, tile)
+    if not printed:
+        raise RuntimeError(f"{shipment_id} 的打印箱标按钮未启用")
+
+    def completed_pdf(_):
+        for path in downloads.glob(f"{shipment_id}*.pdf"):
+            if not expected_name.fullmatch(path.name):
+                continue
+            try:
+                if path.stat().st_mtime_ns == before.get(path.name):
+                    continue
+                with path.open("rb") as stream:
+                    data = stream.read()
+                if data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF"):
+                    return path
+            except OSError:
+                continue
+        return None
+
+    source = WebDriverWait(driver, 60).until(completed_pdf, f"{shipment_id} 的箱标 PDF 下载未完成")
+    with tempfile.NamedTemporaryFile(dir=output_dir, suffix=".tmp", delete=False) as temp:
+        temporary_path = Path(temp.name)
+    try:
+        shutil.copyfile(source, temporary_path)
+        temporary_path.replace(destination)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    return destination
+
+
+def _amazon_box_details(shipment_data, box_count):
+    measurements = getattr(shipment_data, "carton_measurements", {})
+    numbers = [str(number) for number in range(1, int(box_count) + 1)]
+    if not measurements:
+        return {number: {"weight": 44, "width": 24, "length": 16, "height": 16} for number in numbers}
+    if measurements.keys() != set(numbers):
+        raise ValueError("实测箱重和箱规未覆盖亚马逊装箱的全部箱号")
+
+    def imperial(value, divisor):
+        return float((value / divisor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    details = {}
+    for number in numbers:
+        weight, (length, width, height) = measurements[number]
+        details[number] = {
+            "weight": imperial(weight, Decimal("0.45359237")),
+            "length": imperial(length, Decimal("2.54")),
+            "width": imperial(width, Decimal("2.54")),
+            "height": imperial(height, Decimal("2.54")),
+        }
+    return details
 
 
 def fill_amazon_packing_template(
@@ -689,6 +1242,7 @@ def fill_amazon_packing_template(
         raise FileNotFoundError(f"Amazon 装箱模板不存在：{source}")
     if int(box_count) <= 0:
         raise ValueError("Amazon 装箱模板的箱数必须大于 0")
+    carton_details = _amazon_box_details(shipment_data, box_count)
     destination = (
         Path(output_path)
         if output_path is not None
@@ -863,10 +1417,9 @@ def fill_amazon_packing_template(
             written_quantities[sku] = sku_quantities
 
         box_count_cell.value = int(box_count)
-        detail_values = {"weight": 44, "width": 24, "length": 16, "height": 16}
         for box_number in range(1, int(box_count) + 1):
             column = first_box_column + box_number - 1
-            for detail_name, detail_value in detail_values.items():
+            for detail_name, detail_value in carton_details[str(box_number)].items():
                 worksheet.cell(detail_rows[detail_name], column).value = detail_value
 
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -881,11 +1434,18 @@ def fill_amazon_packing_template(
             message="Workbook contains no default style, apply openpyxl's default",
             category=UserWarning,
         )
-        verification = load_workbook(destination, data_only=False, read_only=True)
+        # Verification uses random cell access. Streaming mode would reparse
+        # the worksheet for every cell in all 38 box columns.
+        verification = load_workbook(destination, data_only=False, read_only=False)
     try:
         verified_sheet = verification[sheet_name]
         if int(verified_sheet.cell(box_count_label.row, box_count_column).value) != int(box_count):
             raise ValueError("填写后的 Amazon 装箱模板箱数校验失败")
+        for box_number in range(1, int(box_count) + 1):
+            column = first_box_column + box_number - 1
+            for detail_name, expected in carton_details[str(box_number)].items():
+                if verified_sheet.cell(detail_rows[detail_name], column).value != expected:
+                    raise ValueError(f"填写后的 Amazon 装箱模板第 {box_number} 箱箱规校验失败：{detail_name}")
         for sku, quantities in written_quantities.items():
             row_number = template_rows[sku]
             actual = [
@@ -976,7 +1536,48 @@ class WorkflowPaused(RuntimeError):
     """The workflow has stopped and diagnostic artifacts have been saved."""
 
 
-def Work_Module(driver, shipment_data=None, stop_before_submit=False):
+def _inventory_batch_query_matches(url: str, skus: list[str]) -> bool:
+    """Amazon encodes the searchSku value twice, including spaces and commas."""
+    if not skus:
+        return False
+    raw = parse_qs(urlsplit(url).query).get("searchSku", [""])[0]
+    expected = set(skus)
+    return any(
+        {part.strip() for part in candidate.split(",") if part.strip()} == expected
+        for candidate in (raw, unquote(raw))
+    )
+
+
+RESTOCK_ORIGIN = "https://sellercentral.amazon.com"
+RESTOCK_BRIDGE_PATH = "/gp/ssof/workflow/sendinventory.html"
+
+
+def _checked_restock_bridge(url: str, skus: list[str]) -> str:
+    """Accept only Amazon's own Send Inventory link for this exact SKU set."""
+    page = urlsplit(url)
+    if (page.scheme, page.netloc) != ("https", "sellercentral.amazon.com"):
+        raise ValueError("发送库存链接不在美国站 Seller Central")
+    if page.path == "/mons-selections":
+        redirects = parse_qs(page.query, keep_blank_values=True).get("redirect_to", [])
+        if len(redirects) != 1:
+            raise ValueError("亚马逊跳转未提供唯一的补货地址")
+        bridge = urlsplit(redirects[0])
+        if bridge.scheme or bridge.netloc:
+            raise ValueError("亚马逊返回的补货地址不是站内路径")
+    else:
+        bridge = page
+    if bridge.path != RESTOCK_BRIDGE_PATH or not bridge.query or bridge.fragment:
+        raise ValueError("亚马逊返回的补货地址无效")
+    parameters = parse_qsl(bridge.query, keep_blank_values=True)
+    bridge_skus = [value for key, value in parameters if re.fullmatch(r"mSku\.\d+", key)]
+    if not skus or len(bridge_skus) != len(skus) or set(bridge_skus) != set(skus):
+        raise ValueError("发送库存跳转参数中的 SKU 与发货表不一致")
+    return f"{RESTOCK_ORIGIN}{bridge.path}?{bridge.query}"
+
+
+def Work_Module(
+    driver, shipment_data=None, stop_before_submit=False, *, resume_sta_id=None, batch=None
+):
     """Prepare a shipment, inspect the minimum-split FC, and ask what to do."""
     from datetime import datetime
     from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
@@ -1316,6 +1917,7 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
                 if ready:
                     return ready
             return False
+        # time.sleep(random.randint(5,10))
 
         debug(
             f"准备在行内点击 KAT 控件：selector={selector!r}，"
@@ -1600,6 +2202,294 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
         )
         return downloaded_path
 
+    def new_inventory_field(driver_instance):
+        for field in visible_elements(driver_instance, "input[role='combobox']"):
+            label = (field.get_attribute("aria-label") or "").strip().casefold()
+            if label in {"筛选商品", "filter products"}:
+                return field
+        return None
+
+    def inventory_text_control(driver_instance, selector, labels, prefix=False):
+        for element in visible_elements(driver_instance, selector):
+            text = " ".join((element.text or "").split()).casefold()
+            aria = (element.get_attribute("aria-label") or "").strip().casefold()
+            for label in labels:
+                label = label.casefold()
+                if text == label or aria == label or (prefix and text.startswith(label)):
+                    return element
+        return None
+
+    def new_inventory_rows(driver_instance):
+        # React IDs such as :r1hj: are regenerated. Match the decoded mSku in
+        # the actual SKU link, never a substring in a title or a parent SKU.
+        return driver_instance.execute_script(
+            """
+            return [...document.querySelectorAll('tbody tr')].flatMap(row => {
+                if (!row.getClientRects().length) return [];
+                const links = [...row.querySelectorAll('a[href]')];
+                const link = links.find(a => {
+                    const url = new URL(a.getAttribute('href'), document.baseURI);
+                    return url.pathname === '/skucentral' && url.searchParams.has('mSku');
+                });
+                if (!link) return [];
+                const url = new URL(link.getAttribute('href'), document.baseURI);
+                return [{sku: url.searchParams.get('mSku'), row}];
+            });
+            """
+        ) or []
+
+    def new_inventory_row(driver_instance, sku):
+        rows = [entry["row"] for entry in new_inventory_rows(driver_instance)
+                if entry["sku"] == sku]
+        if len(rows) > 1:
+            pause(f"新版库存页同一 SKU 出现多个商品行，无法唯一选择：{sku}")
+        return rows[0] if rows else None
+
+    def new_inventory_selected_count(driver_instance):
+        button = inventory_text_control(
+            driver_instance, "button", ("批量操作", "bulk actions"), prefix=True
+        )
+        if not button:
+            return None
+        match = re.search(r"[（(]\s*([\d,]+)\s*[)）]", button.text or "")
+        return int(match.group(1).replace(",", "")) if match else 0
+
+    def select_new_inventory_skus():
+        skus = [str(item["SKU"]) for item in shipment_data]
+        if not skus or len(set(skus)) != len(skus):
+            pause("发货数据的 SKU 为空或重复，请先核对发货表")
+        if any(not sku.strip() or sku != sku.strip() or re.search(r"[,\r\n]", sku)
+               for sku in skus):
+            pause("批量 SKU 筛选不支持空 SKU、首尾空格、逗号或换行，请先核对发货表")
+        driver.execute_script("window.scrollTo(0, 0);")
+        clear = inventory_text_control(driver, "a", ("清除筛选条件", "clear filters"))
+        if clear:
+            clear.click()
+            wait_until(
+                lambda d: not inventory_text_control(d, "a", ("清除筛选条件", "clear filters")),
+                "新版库存页未清除原有筛选条件",
+            )
+
+        # Load up to 250 products together. Re-searching one SKU at a time
+        # clears the new UI's selectedItems, so it cannot be used here.
+        preferences = wait_until(
+            lambda d: inventory_text_control(d, "button", ("首选项", "preferences")),
+            "新版库存页未找到首选项按钮",
+        )
+        preferences.click()
+        def page_size_radio(d):
+            # Cloudscape hides the native input with opacity: 0. Selenium's
+            # is_displayed() is false for it even while its label is visible.
+            for radio in d.find_elements(By.CSS_SELECTOR, "input[type='radio'][value='250']"):
+                if not radio.is_enabled():
+                    continue
+                label = d.execute_script(
+                    r"""
+                    const input = arguments[0];
+                    const ids = (input.getAttribute('aria-labelledby') || '').split(/\s+/);
+                    return ids.map(id => document.getElementById(id))
+                        .find(element => element && element.textContent.trim() === '250')
+                        || [...input.labels].find(element => element.textContent.trim() === '250')
+                        || null;
+                    """,
+                    radio,
+                )
+                if label and label.is_displayed():
+                    return radio
+            return None
+
+        page_size = wait_until(page_size_radio, "新版库存页未找到每页 250 个结果的可见标签")
+        if not page_size.is_selected():
+            driver.execute_script("arguments[0].click();", page_size)
+        wait_until(
+            lambda d: (radio := page_size_radio(d)) and radio.is_selected(),
+            "新版库存页每页 250 个结果未成功选中",
+        )
+        debug("新版库存页每页 250 个结果已选中，准备确认首选项")
+        confirm = wait_until(
+            lambda d: inventory_text_control(d, "button", ("确认", "confirm")),
+            "新版库存页首选项未找到确认按钮",
+        )
+        confirm.click()
+        wait_element_gone(confirm, "新版库存页首选项未关闭")
+
+        field = wait_until(new_inventory_field, "新版库存页筛选框未出现")
+        field.click()
+        sku_option = wait_until(
+            lambda d: inventory_text_control(d, "[role='option']", ("SKUs (",), prefix=True),
+            "新版库存页未找到 SKUs (SKU1, SKU2,...) 批量筛选属性",
+        )
+        sku_option.click()
+        field = wait_until(new_inventory_field, "新版库存页 SKU 筛选输入框未出现")
+        if not (field.get_attribute("value") or "").strip().startswith("SKUs"):
+            pause("未进入批量 SKU 筛选状态，已停止以避免误选")
+        field.send_keys(Keys.END)
+        field.send_keys(",".join(skus))
+        field.send_keys(Keys.ENTER)
+        catalog_mode = False
+        try:
+            WebDriverWait(driver, 8, poll_frequency=poll_interval).until(
+                lambda d: _inventory_batch_query_matches(d.current_url, skus)
+            )
+        except TimeoutException:
+            # Some Seller Central deployments silently discard long SKU lists.
+            # Keep one catalog view and select exact child SKUs instead of
+            # changing filters repeatedly (which would clear the selection).
+            catalog_mode = True
+            debug("批量筛选未生效，改为展开目录变体并按完整 SKU 精确选择")
+            clear = inventory_text_control(driver, "a", ("清除筛选条件", "clear filters"))
+            if clear:
+                clear.click()
+            wait_until(
+                lambda d: not inventory_text_control(d, "a", ("清除筛选条件", "clear filters")),
+                "目录回退模式未清除原筛选条件",
+            )
+
+        def results_ready(d):
+            if d.execute_script(
+                "return [...document.querySelectorAll('tbody tr')].some(row => "
+                "/正在加载商品|Loading products/i.test(row.innerText));"
+            ):
+                return False
+            entries = new_inventory_rows(d)
+            # A URL update can precede React replacing the previous results.
+            return entries if entries and (catalog_mode or all(entry["sku"] in skus for entry in entries)) else False
+
+        selected_skus = set()
+        seen_pages = set()
+        wanted = set(skus)
+
+        def select_matching_rows(entries):
+            for sku in [entry["sku"] for entry in entries]:
+                if sku not in wanted or sku in selected_skus:
+                    continue
+                row = wait_until(lambda d, current=sku: new_inventory_row(d, current),
+                                 f"新版库存页未找到精确 SKU：{sku}")
+                checkboxes = row.find_elements(By.CSS_SELECTOR, "input[type='checkbox']")
+                if len(checkboxes) != 1 or not checkboxes[0].is_enabled():
+                    pause(f"新版库存页 SKU 复选框不可用或不唯一：{sku}")
+                checkbox = checkboxes[0]
+                if not checkbox.is_selected():
+                    driver.execute_script("arguments[0].click();", checkbox)
+                wait_until(
+                    lambda d, current=sku: (
+                        (current_row := new_inventory_row(d, current))
+                        and any(box.is_selected() for box in current_row.find_elements(
+                            By.CSS_SELECTOR, "input[type='checkbox']"))
+                    ),
+                    f"新版库存页 SKU 未成功勾选：{sku}",
+                )
+                selected_skus.add(sku)
+                debug(f"新版库存SKU已勾选：{len(selected_skus)}/{len(skus)}，SKU={sku}")
+
+        while True:
+            entries = wait_until(results_ready, "批量 SKU 筛选无商品结果或仍在加载",
+                                 timeout=first_inventory_search_timeout)
+            if catalog_mode:
+                parents = [entry["sku"] for entry in entries if entry["row"].find_elements(
+                    By.CSS_SELECTOR, "button[aria-label='展开'][aria-expanded='false'], "
+                    "button[aria-label='Expand'][aria-expanded='false']"
+                )]
+                # Prioritize obvious SKU families, then check differently named
+                # parent listings as well; parent and child SKUs need not match.
+                parents.sort(key=lambda parent: not any(sku.startswith(parent + "-") for sku in skus))
+                for index, parent in enumerate(parents):
+                    row = new_inventory_row(driver, parent)
+                    if not row:
+                        continue
+                    buttons = row.find_elements(
+                        By.CSS_SELECTOR, "button[aria-label='展开'][aria-expanded='false'], "
+                        "button[aria-label='Expand'][aria-expanded='false']",
+                    )
+                    if not buttons:
+                        continue
+                    driver.execute_script(
+                        "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();", buttons[0]
+                    )
+                    wait_until(
+                        lambda d, current=parent: (
+                            (parent_row := new_inventory_row(d, current))
+                            and parent_row.find_elements(
+                                By.CSS_SELECTOR, "button[aria-expanded='true'][aria-label='折叠'], "
+                                "button[aria-expanded='true'][aria-label='Collapse']",
+                            )
+                        ),
+                        f"目录父体变体未展开：{parent}",
+                    )
+                    def parent_children_loaded(d, current=parent):
+                        parent_row = new_inventory_row(d, current)
+                        if not parent_row:
+                            return False
+                        return d.execute_script(
+                            """
+                            const row = arguments[0], parent = arguments[1];
+                            const loading = [...document.querySelectorAll('[data-parentrow]')]
+                                .some(element => element.getAttribute('data-parentrow') === parent);
+                            const next = row.nextElementSibling;
+                            return !loading && next && next.getAttribute('aria-level') === '2';
+                            """,
+                            parent_row, current,
+                        )
+                    wait_until(parent_children_loaded, f"目录父体的子 SKU 未加载完成：{parent}")
+                    if (index + 1) % 10 == 0:
+                        debug(f"目录父体展开进度：{index + 1}/{len(parents)}")
+                    entries = wait_until(results_ready, "目录变体仍在加载")
+                    select_matching_rows(entries)
+                    parent_row = new_inventory_row(driver, parent)
+                    collapse = parent_row.find_elements(
+                        By.CSS_SELECTOR, "button[aria-label='折叠'][aria-expanded='true'], "
+                        "button[aria-label='Collapse'][aria-expanded='true']",
+                    ) if parent_row else []
+                    if collapse:
+                        driver.execute_script("arguments[0].click();", collapse[0])
+                        wait_until(
+                            lambda d, current=parent: (
+                                (parent_row := new_inventory_row(d, current))
+                                and parent_row.find_elements(
+                                    By.CSS_SELECTOR, "button[aria-label='展开'][aria-expanded='false'], "
+                                    "button[aria-label='Expand'][aria-expanded='false']",
+                                )
+                            ),
+                            f"目录父体未收起：{parent}",
+                        )
+                    driver.execute_script("window.scrollTo(0, 0);")
+                    wait_until(
+                        lambda d: new_inventory_selected_count(d) == len(selected_skus),
+                        "收起目录父体后已选 SKU 数量与预期不符",
+                    )
+                    if selected_skus == wanted:
+                        break
+                entries = wait_until(results_ready, "目录变体仍在加载")
+            fingerprint = tuple(entry["sku"] for entry in entries)
+            if fingerprint in seen_pages:
+                pause("新版库存页分页重复，已停止以避免漏选 SKU")
+            seen_pages.add(fingerprint)
+            unexpected = set(fingerprint) - wanted
+            if unexpected and not catalog_mode:
+                pause(f"批量 SKU 筛选返回了未请求的 SKU：{sorted(unexpected)}")
+            select_matching_rows(entries)
+            driver.execute_script("window.scrollTo(0, 0);")
+            wait_until(
+                lambda d: new_inventory_selected_count(d) == len(selected_skus),
+                "新版库存页已选总数与预期不符，可能在分页时丢失了之前的选择",
+            )
+            if selected_skus == wanted:
+                break
+            next_button = inventory_text_control(driver, "button", ("下一页", "next page"))
+            if not next_button or not control_ready(next_button):
+                pause(f"新版库存页找不到以下 SKU：{sorted(wanted - selected_skus)}")
+            driver.execute_script(
+                "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();", next_button
+            )
+            wait_until(
+                lambda d: (
+                    entries if (entries := results_ready(d))
+                    and tuple(entry["sku"] for entry in entries) != fingerprint else False
+                ),
+                "新版库存页点击下一页后结果未更新",
+            )
+        return skus
+
     def inventory_result_fingerprint(driver_instance):
         values = driver_instance.execute_script(
             """
@@ -1703,17 +2593,20 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
         return wait_until(selected, f"SKU checkbox did not become selected: {sku}")
 
     def shipment_row_locator(driver_instance, sku):
-        rows = visible_elements(
-            driver_instance, f"div[data-testid='sku-row-{sku}']"
+        # Keep exact data-testid matching and the existing text fallback, but
+        # scan in one browser call instead of hundreds of WebDriver round trips
+        # for each SKU which belongs to another pagination page.
+        row = driver_instance.execute_script(
+            """
+            const sku = arguments[0];
+            const rows = [...document.querySelectorAll("div[data-testid^='sku-row-']")]
+                .filter(row => row.getClientRects().length > 0);
+            return rows.find(row => row.getAttribute('data-testid') === 'sku-row-' + sku)
+                || rows.find(row => (row.innerText || row.textContent || '').includes(sku))
+                || null;
+            """, sku,
         )
-        if rows:
-            return rows[0]
-        # Some Amazon renders temporarily omit the SKU from data-testid while
-        # the row is being rebuilt. Use the visible row text as a fallback.
-        for row in visible_elements(driver_instance, "div[data-testid^='sku-row-']"):
-            if sku in text_of(row):
-                return row
-        return None
+        return row if row and row.is_displayed() else None
 
     def visible_shipment_skus(driver_instance):
         result = []
@@ -1888,6 +2781,7 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
         )
         if page <= 1:
             debug("当前已经是第1页，不执行分页点击")
+            # 到这里之后 要卡一分钟
             return
         first_visible_row = next(
             iter(visible_elements(driver, "div[data-testid^='sku-row-']")),
@@ -2055,17 +2949,32 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
             f"packing row did not finish loading for SKU {sku}",
         )
 
-    def workflow_row_on_current_page(driver_instance, sku, expected_inputs=None):
-        row = driver_instance.execute_script(
-            """
-            return [...document.querySelectorAll(
-                "[data-testid='input-row']"
-            )].find(node => node.innerText.includes(arguments[0]));
-        """,
-            sku,
+    def packing_rows(driver_instance):
+        # Packing rows use generated IDs. Read the displayed MSKU in UI order.
+        return driver_instance.execute_script(
+            r"""
+            const rows = document.querySelectorAll(
+                "[data-testid='sku-quantity-inputs'] [data-testid='input-row']"
+            );
+            return [...rows].flatMap(row => {
+                if (!row.getClientRects().length || getComputedStyle(row).visibility !== 'visible') {
+                    return [];
+                }
+                const cell = row.querySelector("[data-testid='msku']");
+                const sku = cell?.querySelector('span')?.textContent.trim()
+                    || cell?.textContent.replace(/^\s*SKU\s*[:：]\s*/i, '').trim();
+                return sku ? [[sku, row]] : [];
+            });
+            """,
         )
-        if not row or not row.is_displayed():
+
+    def workflow_row_on_current_page(driver_instance, sku, expected_inputs=None):
+        matches = [row for value, row in packing_rows(driver_instance) if value == sku]
+        if len(matches) > 1:
+            pause(f"装箱表单中同一 SKU 出现多次：{sku}")
+        if not matches:
             return False
+        row = matches[0]
         if expected_inputs is not None:
             inputs = visible_elements(row, "kat-input")
             if len(inputs) != expected_inputs:
@@ -2163,6 +3072,42 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
             return False
 
         return wait_until(loaded, "the own-carrier option did not finish loading")
+
+    def confirm_web_packing():
+        modal = "kat-modal[data-testid='modal-overlay'][visible='true']"
+        confirm = f"{modal} kat-button[data-testid='modal-confirm-button']"
+        warning = f"{modal} kat-alert[data-testid='pack-group-cli-warning-results']"
+        ignore_button = f"{confirm}[label*='忽略警告'], {confirm}[label*='ignore warning' i]"
+
+        def confirmation_state(d):
+            alerts = visible_elements(d, warning)
+            if alerts or visible_elements(d, ignore_button):
+                return "warning", "\n".join(text_of(alert) for alert in alerts)
+            if not visible_elements(d, modal):
+                return "closed", ""
+            return None
+
+        wait_css(confirm)
+        state = confirmation_state(driver)
+        if state is None:
+            kat_click(f"{confirm}:not([label*='忽略警告']):not([label*='ignore warning' i])")
+            state = wait_until(confirmation_state, "Amazon 未返回装箱确认结果")
+        if state[0] == "closed":
+            return True
+
+        print(f"亚马逊装箱警告：\n{state[1] or '请查看装箱表单内的警告详情。'}", flush=True)
+        try:
+            decision = input(
+                "核对实际箱规后，输入 y 忽略警告并确认；直接回车保留表单："
+            ).strip().lower()
+        except EOFError:
+            decision = ""
+        if decision != "y":
+            print("已保留装箱表单，可在浏览器核对箱规后继续。")
+            return False
+        kat_click(ignore_button)
+        wait_until(lambda d: not visible_elements(d, modal), "接受警告后装箱表单未关闭")
+        return True
 
     def wait_packing_saved(*expected_text):
         """Wait until Amazon has rendered and persisted the packing summary."""
@@ -2273,74 +3218,24 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
         debug(f"Amazon Excel 装箱文件验证通过：箱数={expected_boxes}")
         return result
 
-    def wait_for_minimum_split_codes(timeout=None):
-        """Return FC codes from the minimum-split row for the West region."""
-        row_selector = "kat-table-row.placement-list-view-table__data-row"
-        trace_state = {"next_report": 0.0}
+    def wait_for_placement_review(timeout=None):
+        """Wait for the West minimum-split row or an already confirmed shipment."""
 
         def locate(d):
-            observed_rows = []
             try:
-                for row in d.find_elements(By.CSS_SELECTOR, row_selector):
-                    labels = row.find_elements(
-                        By.CSS_SELECTOR,
-                        "[data-testid='placement-list-view-plan-option']",
-                    )
-                    label_texts = [
-                        (label.get_attribute("text") or text_of(label)).strip()
-                        for label in labels
-                    ]
-                    if "最小拆分" not in label_texts:
-                        observed_rows.append(
-                            {"方案": label_texts, "区域": "", "目的仓": ""}
-                        )
-                        continue
-                    regions = row.find_elements(
-                        By.CSS_SELECTOR,
-                        "[data-testid='plan-option-region-location']",
-                    )
-                    region_text = " ".join(text_of(region) for region in regions)
-                    if not re.search(r"(?:\bWest\b|西部)", region_text, re.IGNORECASE):
-                        continue
-                    destination_nodes = row.find_elements(
-                        By.CSS_SELECTOR, "[data-testid='destination-nodes']"
-                    )
-                    destination_text = " ".join(
-                        text_of(node) for node in destination_nodes if text_of(node)
-                    ).strip()
-                    observed_rows.append(
-                        {
-                            "方案": label_texts,
-                            "区域": region_text[:120],
-                            "目的仓": destination_text[:200],
-                        }
-                    )
-                    codes = list(dict.fromkeys(
-                        re.findall(
-                            r"(?<![A-Z0-9])[A-Z]{3}\d(?![A-Z0-9])",
-                            destination_text.upper(),
-                        )
-                    ))
-                    if codes:
-                        debug(
-                            f"已读取 West 最小拆分仓库编码：codes={codes}，"
-                            f"匹配行={observed_rows[-1]}"
-                        )
-                        return codes
+                shipments = read_confirmed_shipments(d)
+                if shipments:
+                    return None, shipments
+                placement = read_west_minimum_split(d)
+                if placement:
+                    return placement, []
             except StaleElementReferenceException:
                 return None
-            now = time.monotonic()
-            if now >= trace_state["next_report"]:
-                debug(
-                    f"等待 West 最小拆分仓库编码：可见方案行数={len(observed_rows)}，"
-                    f"已读取行={observed_rows}"
-                )
-                trace_state["next_report"] = now + 3
             return None
 
         return wait_until(
             locate,
-            "West-region minimum-split placement row or destination code did not load",
+            "West minimum-split placement or confirmed FBA shipments did not load",
             timeout,
         )
 
@@ -2361,10 +3256,8 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
         """Discard the current workflow after the user has explicitly chosen y."""
         nonlocal step
         step = "restart-current-workflow"
-        workflow_id_selector = "[data-testid='workflow-summary-workflow-id']"
-
         def current_workflow_id(d):
-            for element in d.find_elements(By.CSS_SELECTOR, workflow_id_selector):
+            for element in d.find_elements(By.CSS_SELECTOR, STA_WORKFLOW_ID_SELECTOR):
                 value = text_of(element)
                 if value:
                     return value
@@ -2467,11 +3360,76 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
 
     def finish_after_packing():
         nonlocal step
+
+        def export_confirmed(shipments):
+            nonlocal step
+            step = "export-confirmed-shipments"
+            for shipment_id, name, address in shipments:
+                print(f"{shipment_id} | {name} | {address}")
+
+            def sta_for_this_confirmation(d):
+                if read_confirmed_shipments(d) == shipments:
+                    return read_sta_workflow_id(d)
+                return ""
+
+            def record_result(path):
+                if batch is not None and batch["result"] is None:
+                    from shipment_ide import bind_result
+                    try:
+                        bind_result(batch, path)
+                    except (OSError, ValueError) as error:
+                        print(f"货件已导出，本票关联暂未保存：{error}")
+
+            try:
+                sta_workflow_id = WebDriverWait(
+                    driver,
+                    min(wait_timeout, 10),
+                    poll_frequency=poll_interval,
+                    ignored_exceptions=(StaleElementReferenceException,),
+                ).until(sta_for_this_confirmation)
+            except TimeoutException:
+                sta_workflow_id = None
+                print("确认页未读到唯一的 STA 任务号，将导出已确认的 FBA 货件。")
+            else:
+                print(f"STA 任务号：{sta_workflow_id}")
+
+            try:
+                path = save_confirmed_shipments(shipments, sta_workflow_id=sta_workflow_id)
+            except OSError as error:
+                print(f"货件已确认，结果表保存失败：{error}。浏览器保持打开，可核对上方货件信息。")
+            else:
+                print(f"已导出 {len(shipments)} 票确认货件：{path}")
+                record_result(path)
+
+            step = "download-amazon-box-labels"
+            for shipment_id, _, _ in shipments:
+                try:
+                    labels = download_amazon_box_labels(driver, shipment_id)
+                except Exception as error:
+                    print(f"{shipment_id} 的箱标下载未完成：{error}")
+                else:
+                    print(f"已下载箱子标签：{labels}")
+
+            if sta_workflow_id:
+                step = "wait-for-shipment-tracking-numbers"
+                try:
+                    wait_for_tracking_numbers(driver, shipments, sta_workflow_id, on_saved=record_result)
+                    input("追踪编号已保存。按 Enter 结束程序，紫鸟浏览器保持打开：")
+                except (KeyboardInterrupt, EOFError):
+                    print("\n结束等待，紫鸟浏览器保持打开。")
+                except Exception as error:
+                    print(f"追踪编号监控暂停：{error}")
+            return "keep_open"
+
         step = "confirm-and-continue"
         kat_click("kat-button[data-testid='confirm-and-continue']")
 
         step = "wait-placement-options"
-        warehouse_codes = wait_for_minimum_split_codes()
+        placement, shipments = wait_for_placement_review()
+        if shipments:
+            return export_confirmed(shipments)
+        record_sta_draft(driver, placement)
+        warehouse_codes = placement["warehouse_codes"]
         remote_codes = [
             code for code in warehouse_codes if code in western_remote_warehouses
         ]
@@ -2487,9 +3445,29 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
                 "未命中偏远仓索引。"
             )
         while True:
+            shipments = read_confirmed_shipments(driver)
+            if shipments:
+                return export_confirmed(shipments)
             decision = input(
-                "输入 y：放弃当前货件并重新创建；输入 N：结束程序并保留浏览器："
+                "输入 C 等待浏览器确认发货并导出，Y 重新创建，N 结束并保留浏览器："
             ).strip().lower()
+            shipments = read_confirmed_shipments(driver)
+            if shipments:
+                return export_confirmed(shipments)
+            if decision == "c":
+                step = "wait-for-confirmed-shipments"
+                print("请在浏览器选择发货方案，并按页面提示确认发货。进入打印箱子标签后会自动导出。")
+                try:
+                    shipments = WebDriverWait(
+                        driver,
+                        wait_timeout,
+                        poll_frequency=poll_interval,
+                        ignored_exceptions=(StaleElementReferenceException,),
+                    ).until(read_confirmed_shipments)
+                except TimeoutException:
+                    print("还未读到完整的确认货件信息。完成浏览器操作后，可再次输入 C。")
+                    continue
+                return export_confirmed(shipments)
             if decision == "n":
                 print("程序结束；紫鸟店铺浏览器保持打开。")
                 return "keep_open"
@@ -2497,7 +3475,152 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
                 click_restart_and_wait()
                 print("当前货件已重新开始，准备返回库存页重新创建。")
                 return "restart"
-            print("输入无效，请只输入 y 或 N。")
+            print("输入无效，请输入 C、Y 或 N。")
+
+    def open_quantity_workflow():
+        nonlocal step
+        step = "select-skus"
+        inventory_mode, _ = first_available([
+            ("new", "input[role='combobox'][aria-label='筛选商品'], "
+                    "input[role='combobox'][aria-label='Filter products']"),
+            ("legacy", "kat-input[placeholder*='SKU']"),
+        ], timeout=first_inventory_search_timeout)
+        if inventory_mode == "new":
+            debug("检测到新版管理商品页面，使用批量 SKU 筛选")
+            select_new_inventory_skus()
+        else:
+            for index, item in enumerate(shipment_data):
+                sku = item["SKU"]
+                debug(
+                    f"开始选择库存SKU：进度={index + 1}/{len(shipment_data)}，SKU={sku}"
+                )
+                if index == 0 and first_inventory_page_ready_delay:
+                    time.sleep(first_inventory_page_ready_delay)
+                kat_fill_selector("kat-input[placeholder*='SKU']", sku)
+                search_button = wait_css("div[class*='SearchBox-module__searchButton']")
+                search_button.click()
+                if index == 0 and first_inventory_search_delay:
+                    time.sleep(first_inventory_search_delay)
+                wait_search_result(
+                    sku,
+                    timeout=first_inventory_search_timeout if index == 0 else None,
+                )
+                kat_click_in(
+                    lambda d, current_sku=sku: d.execute_script(
+                        "return document.getElementById(arguments[0]);", current_sku
+                    ),
+                    "kat-checkbox",
+                    "div[role='checkbox']",
+                )
+                wait_sku_selected(sku)
+                debug(
+                    f"库存SKU选择完成：进度={index + 1}/{len(shipment_data)}，SKU={sku}"
+                )
+
+        step = "open-restock-workflow"
+        debug(f"全部库存SKU已勾选：数量={len(shipment_data)}，准备打开补货流程")
+        debug_page_state("打开补货流程前")
+        if inventory_mode == "new":
+            driver.execute_script("window.scrollTo(0, 0);")
+            bulk_button = wait_until(
+                lambda d: inventory_text_control(d, "button", ("批量操作", "bulk actions"), prefix=True),
+                "新版库存页未找到批量操作按钮",
+            )
+            bulk_button.click()
+            menu_item = wait_until(
+                lambda d: inventory_text_control(
+                    d, "[role='menuitem']",
+                    ("发送库存", "send inventory", "send/replenish inventory"),
+                ),
+                "新版批量操作菜单未找到发送库存入口",
+            )
+        else:
+            kat_click("kat-dropdown-button[variant='primary']", "button[part*='toggle']")
+            menu_item = deep_element("button[role='menuitem'][data-action='9']")
+        existing_windows = set(driver.window_handles)
+        inventory_url_before = driver.current_url
+        inventory_window_before = driver.current_window_handle
+        driver.execute_script("arguments[0].click();", menu_item)
+        def restock_window(d):
+            new_window = next((handle for handle in d.window_handles
+                               if handle not in existing_windows), None)
+            if new_window:
+                return new_window
+            path = urlsplit(d.current_url).path
+            if (d.current_url != inventory_url_before
+                    and path not in {"/amazonsell/manage-products", "/myinventory/inventory"}):
+                return inventory_window_before
+            return False
+
+        workflow_window = wait_until(
+            restock_window,
+            "发送库存后没有打开补货页面（已检查新标签页和当前标签页）",
+        )
+        driver.switch_to.window(workflow_window)
+        debug(f"已进入补货标签页：窗口={workflow_window}")
+        wait_document_ready()
+        wait_css("body")
+        selected_skus = [str(item["SKU"]) for item in shipment_data]
+
+        def restock_landing_state(d):
+            page = urlsplit(d.current_url)
+            body = d.find_element(By.CSS_SELECTOR, "body").text
+            if page.path == RESTOCK_BRIDGE_PATH and (
+                len(d.current_url) > 7000
+                or "request could not be satisfied" in (d.title + " " + body).lower()
+            ):
+                return "long-bridge"
+            if re.search(r"不支援的操作|不支持的操作|unsupported operation", body, re.IGNORECASE):
+                return "unsupported"
+            if page.path.startswith("/fba/sendtoamazon/") or shipment_row_locator(d, selected_skus[0]):
+                return "workflow"
+            return None
+
+        landing = wait_until(restock_landing_state, "亚马逊未进入补货页面，请检查店铺和商城状态", timeout=60)
+        if (
+            landing == "unsupported"
+            and urlsplit(driver.current_url).path == "/mons-selections"
+        ):
+            try:
+                bridge_url = _checked_restock_bridge(driver.current_url, selected_skus)
+            except ValueError as error:
+                pause(str(error))
+            debug(f"亚马逊跳转页返回不支援的操作，按原补货地址重试一次：SKU 数量={len(selected_skus)}")
+            driver.get(bridge_url)
+            wait_document_ready()
+            landing = wait_until(restock_landing_state, "重试后亚马逊未进入补货页面", timeout=60)
+
+        if landing == "long-bridge":
+            # The new UI generates an overlong GET for large selections. The
+            # same Amazon bridge accepts form POST with those observed fields.
+            try:
+                bridge_url = _checked_restock_bridge(driver.current_url, selected_skus)
+            except ValueError as error:
+                pause(str(error))
+            bridge = urlsplit(bridge_url)
+            parameters = parse_qsl(bridge.query, keep_blank_values=True)
+            debug(f"发送库存网址过长（{len(bridge_url)} 字符），保留原参数改用同一入口的表单提交")
+            driver.execute_script(
+                """
+                const [action, entries] = arguments;
+                const form = document.createElement('form');
+                form.method = 'POST'; form.action = action;
+                for (const [name, value] of entries) {
+                    const input = document.createElement('input');
+                    input.type = 'hidden'; input.name = name; input.value = value;
+                    form.appendChild(input);
+                }
+                document.body.appendChild(form); form.submit();
+                """,
+                bridge.scheme + "://" + bridge.netloc + bridge.path,
+                parameters,
+            )
+            wait_until(lambda d: d.current_url != bridge_url, "发送库存表单提交后页面未跳转")
+            wait_document_ready()
+            landing = wait_until(restock_landing_state, "发送库存后亚马逊未进入补货页面", timeout=60)
+        if landing != "workflow":
+            pause(f"亚马逊未打开补货页面：{urlsplit(driver.current_url).path}，结果={landing}")
+        debug_page_state("补货流程新标签页已加载")
 
     try:
         debug(
@@ -2511,192 +3634,114 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
             f"{first_inventory_page_ready_delay:g}秒，轮询间隔={poll_interval:g}秒"
         )
         debug_page_state("工作流开始")
-        step = "select-skus"
-        for index, item in enumerate(shipment_data):
-            sku = item["SKU"]
-            debug(
-                f"开始选择库存SKU：进度={index + 1}/{len(shipment_data)}，SKU={sku}"
-            )
-            if index == 0 and first_inventory_page_ready_delay:
-                debug(
-                    f"首次搜索前等待库存页面稳定：{first_inventory_page_ready_delay:g}秒，"
-                    f"等待结束后才填写SKU"
-                )
-                time.sleep(first_inventory_page_ready_delay)
-                debug("首次搜索前库存页面等待结束")
-            kat_fill_selector("kat-input[placeholder*='SKU']", sku)
-            search_button = wait_css("div[class*='SearchBox-module__searchButton']")
-            debug(
-                f"准备点击库存搜索按钮：SKU={sku}，"
-                f"按钮={describe_element(search_button)}"
-            )
-            search_button.click()
-            debug(f"库存搜索按钮点击命令已执行：SKU={sku}")
-            if index == 0 and first_inventory_search_delay:
-                debug(
-                    f"首次搜索点击后额外等待：{first_inventory_search_delay:g}秒"
-                )
-                time.sleep(first_inventory_search_delay)
-            wait_search_result(
-                sku,
-                timeout=first_inventory_search_timeout if index == 0 else None,
-            )
-            kat_click_in(
-                lambda d, current_sku=sku: d.execute_script(
-                    "return document.getElementById(arguments[0]);", current_sku
-                ),
-                "kat-checkbox",
-                "div[role='checkbox']",
-            )
-            wait_sku_selected(sku)
-            debug(
-                f"库存SKU选择完成：进度={index + 1}/{len(shipment_data)}，SKU={sku}"
-            )
-
-        step = "open-restock-workflow"
-        debug(f"全部库存SKU已勾选：数量={len(shipment_data)}，准备打开补货流程")
-        debug_page_state("打开补货流程前")
-        kat_click("kat-dropdown-button[variant='primary']", "button[part*='toggle']")
-        menu_item = deep_element("button[role='menuitem'][data-action='9']")
-        existing_windows = set(driver.window_handles)
-        driver.execute_script("arguments[0].click();", menu_item)
-        new_window = wait_until(
-            lambda d: next(
-                (handle for handle in d.window_handles if handle not in existing_windows),
-                None,
-            ),
-            "the restock workflow did not open a new browser tab",
-        )
-        driver.switch_to.window(new_window)
-        debug(f"已切换到新补货标签页：窗口={new_window}")
-        wait_document_ready()
-        wait_css("body")
-        debug_page_state("补货流程新标签页已加载")
-
-        step = "acknowledge-prep-instructions"
-        # On a first shipment, this is the actionable link that opens the
-        # preparation dialog. The *_updated link is only a status notice.
-        prep_link_selector = "kat-link[data-testid='prep-modal-link']"
-        prep_updated_selector = "kat-link[data-testid='prep-instructions-updated']"
-        quantity_selector = (
-            "kat-input[data-testid='sku-readiness-number-of-units-input']"
-        )
-
-        # 自动预处理已全部禁用：由人工完成 prep-modal-link 操作。
-        # 这里不重置分页，避免跳转干扰人工处理。
-        print("[调试] 已跳过全部自动预处理，不会点击 prep-modal-link。", flush=True)
-        for item in []:
-            sku = item["SKU"]
-            row = find_shipment_row_across_pages(sku)
-            page, total_pages = shipment_page_info(driver)
-            debug(f"开始检查预处理：SKU={sku}，当前页={page}/{total_pages}")
-            prep_candidate_seen_at = 0.0
-
-            def prep_or_quantity_ready(d):
-                nonlocal prep_candidate_seen_at
-                current_row = shipment_row_locator(d, sku)
-                if not current_row:
-                    return False
-                quantity_hosts = current_row.find_elements(
-                    By.CSS_SELECTOR, quantity_selector
-                )
-                if any(
-                    control_ready(host, "input, textarea") for host in quantity_hosts
-                ):
-                    return "ready", None
-                # This status link means the preparation was already handled.
-                # It has priority over prep-modal-link, which may remain visible.
-                if visible_elements(current_row, prep_updated_selector):
-                    return "updated", None
-                links = visible_elements(current_row, prep_link_selector)
-                if not links:
-                    return False
-                # The warning/status link can render a moment after the
-                # actionable link. Do not click during that transition.
-                if not prep_candidate_seen_at:
-                    prep_candidate_seen_at = time.monotonic()
-                    debug(f"发现预处理入口，等待状态稳定：{sku}")
-                    return False
-                if time.monotonic() - prep_candidate_seen_at < 3:
-                    return False
-                return "prep", links[0]
-
-            prep_state, link = wait_until(
-                prep_or_quantity_ready,
-                f"preparation link or enabled quantity input did not appear for SKU {sku}",
-            )
-            debug(f"预处理检查结果：SKU={sku}，结果={prep_state}")
-            # The preparation link can remain visible after it was handled.
-            # An enabled quantity input is the reliable completion signal, so
-            # never reopen the preparation dialog for an already-ready SKU.
-            if prep_state == "ready":
-                debug(f"跳过已处理SKU：{sku}，数量框已经启用")
-                continue
-            if prep_state == "updated":
-                debug(f"跳过已预处理SKU：{sku}，检测到‘预处理信息已更新’")
-                wait_until(
-                    lambda d, current_sku=sku: (
-                        shipment_quantity_input_on_current_page(d, current_sku)
-                        and control_ready(
-                            shipment_quantity_input_on_current_page(d, current_sku),
-                            "input, textarea",
-                        )
-                    ),
-                    f"已预处理SKU的数量框未启用：{sku}",
-                )
-                continue
-
-            debug(f"准备点击首次发货预处理链接：{sku}")
-            target = shadow_query(link, "a, button, [role='link']") or link
-            driver.execute_script(
-                "arguments[0].scrollIntoView({block: 'center'}); arguments[0].click();",
-                target,
-            )
-            kat_click("kat-button[data-testid='prep-instruction-ack-btn']")
-            save_selector = "kat-button[data-testid='packing-template-save-button']"
-            save_host = wait_css(save_selector)
-            prep_modal = closest_element(save_host, "kat-modal")
-            kat_click(save_selector)
-            debug(f"预处理已保存：{sku}，等待数量框启用")
-            wait_element_gone(
-                prep_modal,
-                "the preparation-instructions dialog did not close after saving",
-            )
-
-            def prep_item_saved(d):
-                if visible_elements(d, save_selector):
-                    return False
-                current_row = shipment_row_locator(d, sku)
-                if not current_row:
-                    return False
-                current_links = visible_elements(current_row, prep_link_selector)
-                quantity_hosts = current_row.find_elements(
-                    By.CSS_SELECTOR, quantity_selector
-                )
-                quantity_enabled = any(
-                    control_ready(host, "input, textarea") for host in quantity_hosts
-                )
-                # Amazon may keep prep-modal-link visible after saving. The
-                # enabled quantity input, not link removal, is the completion
-                # signal for this SKU.
-                if quantity_enabled:
-                    return True
-                try:
-                    return not link.is_displayed() and any(
-                        control_ready(host, "input, textarea")
-                        for host in quantity_hosts
+        items_by_sku = {item["SKU"]: item for item in shipment_data}
+        if resume_sta_id is None:
+            open_quantity_workflow()
+        else:
+            step = "verify-existing-draft"
+            page_url = urlsplit(driver.current_url)
+            if (
+                page_url.scheme != "https"
+                or page_url.hostname != "sellercentral.amazon.com"
+                or page_url.path != "/fba/sendtoamazon/confirm_content_step"
+                or parse_qs(page_url.query).get("wf") != [resume_sta_id]
+            ):
+                pause(f"当前标签页不是指定的 STA 数量草稿：{resume_sta_id}")
+            def matching_quantity_page(d):
+                # The footer can be collapsed while editing quantities.
+                footer_ids = {
+                    match.lower()
+                    for element in d.find_elements(By.CSS_SELECTOR, STA_WORKFLOW_ID_SELECTOR)
+                    for match in STA_WORKFLOW_ID_PATTERN.findall(
+                        element.get_attribute("textContent") or ""
                     )
-                except StaleElementReferenceException:
-                    return any(
-                        control_ready(host, "input, textarea")
-                        for host in quantity_hosts
+                }
+                sku_ids = {
+                    row.get_attribute("data-testid").removeprefix("sku-row-")
+                    for row in visible_elements(
+                        d, "[data-testid='all-sku-body-sku-items'] > div[data-testid^='sku-row-']"
                     )
+                }
+                return (
+                    footer_ids == {resume_sta_id}
+                    and shipment_page_info(d) == (1, 1)
+                    and sku_ids == set(items_by_sku)
+                )
 
             wait_until(
-                prep_item_saved,
-                f"preparation instructions did not enable quantity input for SKU {sku}",
+                matching_quantity_page,
+                f"未能核实 STA {resume_sta_id} 的单页 SKU 与装箱表完全一致",
+                timeout=20,
             )
-            debug(f"预处理完成，数量框已启用：{sku}")
+            debug(f"继续已有 STA 草稿：{resume_sta_id}，已核对 {len(items_by_sku)} 个 SKU")
+
+        def ensure_sku_prep(sku):
+            nonlocal step
+            step = "acknowledge-prep-instructions"
+            link_selector = "kat-link[data-testid='prep-modal-link']"
+            ack_selector = "kat-button[data-testid='prep-instruction-ack-btn']"
+            save_selector = "kat-button[data-testid='packing-template-save-button']"
+
+            def quantity_ready(d):
+                row = shipment_row_locator(d, sku)
+                if row is None or row.get_attribute("data-testid") != f"sku-row-{sku}":
+                    return False
+                host = shipment_quantity_input_in_row(row)
+                return host is not None and control_ready(host, "input, textarea")
+
+            def packing_template_modal(d):
+                for modal in visible_elements(d, "kat-modal[data-testid='modal-overlay']"):
+                    for label in visible_elements(
+                        modal, "[data-testid='packing-template-modal-body'] [data-testid='msku']"
+                    ):
+                        if re.sub(r"^SKU\s*[:：]\s*", "", text_of(label)) == sku:
+                            return modal
+                return None
+
+            def prep_state(d):
+                if modal := packing_template_modal(d):
+                    return "save", modal
+                if quantity_ready(d):
+                    return "ready", None
+                row = shipment_row_locator(d, sku)
+                if row is None or row.get_attribute("data-testid") != f"sku-row-{sku}":
+                    return False
+                link = next(iter(visible_elements(row, link_selector)), None)
+                return ("prep", link) if link else False
+
+            state, target = wait_until(
+                prep_state,
+                f"SKU {sku} 的数量框未启用，也未找到预处理入口",
+            )
+            link_clicked = state == "prep"
+            if link_clicked:
+                link = target
+                debug(f"打开 SKU {sku} 的预处理要求：{safe_attribute(link, 'label')}")
+                target = shadow_query(link, "a, button, [role='link']") or link
+                driver.execute_script(
+                    "arguments[0].scrollIntoView({block: 'center'}); arguments[0].click();",
+                    target,
+                )
+                ack_host = wait_css(ack_selector, timeout=30)
+                ack_modal = closest_element(ack_host, "kat-modal")
+                kat_click_in(lambda d: ack_modal, ack_selector)
+                # The confirmation dialog can be replaced by a separate packing
+                # template dialog. Read the SKU in that dialog before saving.
+                state, target = wait_until(
+                    lambda d: (
+                        result if (result := prep_state(d)) and result[0] != "prep" else False
+                    ),
+                    f"SKU {sku} 确认预处理后未启用数量框，也未出现保存按钮",
+                    timeout=45,
+                )
+
+            if state == "save":
+                kat_click_in(packing_template_modal, save_selector)
+                wait_element_gone(target, f"SKU {sku} 的包装详情弹窗保存后未关闭")
+                wait_until(quantity_ready, f"SKU {sku} 保存预处理后数量框仍不可填")
+            if state == "save" or link_clicked:
+                debug(f"SKU {sku} 的预处理已确认，数量框已启用")
+            step = "enter-sku-quantities"
 
         step = "enter-sku-quantities"
         debug_page_state("进入SKU数量填写步骤")
@@ -2708,16 +3753,17 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
         )
         debug("数量页 SKU 行已加载，开始读取分页并批量填写")
         reset_shipment_sku_page()
-        items_by_sku = {item["SKU"]: item for item in shipment_data}
         completed_skus = set()
         page, total_pages = 1, 1
         while len(completed_skus) < len(items_by_sku):
             page, total_pages = shipment_page_info(driver)
             visible_skus = visible_shipment_skus(driver)
+            # Follow the visible UI rows from top to bottom; use SKU only to
+            # look up the spreadsheet data, never to determine row order.
             page_items = [
-                item
-                for sku, item in items_by_sku.items()
-                if sku not in completed_skus and shipment_row_locator(driver, sku)
+                items_by_sku[sku]
+                for sku in visible_skus
+                if sku in items_by_sku and sku not in completed_skus
             ]
             debug(
                 f"数量页批处理：当前页={page}/{total_pages}，"
@@ -2743,6 +3789,32 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
             # 当前页全部 SKU 完成后，才进入下一页。
             for item in page_items:
                 sku = item["SKU"]
+                current_row = shipment_row_locator(driver, sku)
+                ready_indicators = visible_elements(current_row, "[data-testid='ready-to-send-text']")
+                if ready_indicators:
+                    quantity_pattern = rf"商品数量\s*[：:]\s*{re.escape(str(item['total']))}(?!\d)"
+                    if not re.search(quantity_pattern, text_of(ready_indicators[0])):
+                        pause(f"SKU 已确认的数量与发货表不一致：{sku}")
+                    completed_skus.add(sku)
+                    debug(f"SKU 数量已确认且与发货表一致，跳过重复填写：{sku}")
+                    continue
+                templates = current_row.find_elements(
+                    By.CSS_SELECTOR, "kat-dropdown[data-testid='packing-template-dropdown']"
+                )
+                if templates:
+                    mixed_options = [option for option in templates[0].find_elements(By.CSS_SELECTOR, "kat-option")
+                                     if (option.get_attribute("textContent") or "").strip() == "混装商品"]
+                    if mixed_options:
+                        mixed_value = mixed_options[0].get_attribute("value")
+                        if templates[0].get_attribute("value") != mixed_value:
+                            escaped_sku = sku.replace("\\", "\\\\").replace("'", "\\'")
+                            kat_select_dropdown(
+                                f"div[data-testid='sku-row-{escaped_sku}'] "
+                                "kat-dropdown[data-testid='packing-template-dropdown']",
+                                mixed_value,
+                                f"SKU {sku} 的混装商品模板",
+                            )
+                ensure_sku_prep(sku)
                 quantity_host = shipment_quantity_input_on_current_page(driver, sku)
                 quantity_field = diagnostic_shadow_query(
                     quantity_host, "input, textarea"
@@ -2915,11 +3987,9 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
         else:
             debug("多箱输入模式下拉框已经出现，跳过重复选择多箱方式")
 
-        if box_count > 10:
+        if box_count > 10 or getattr(shipment_data, "carton_measurements", {}):
             step = "prepare-excel-box-template"
-            debug(
-                f"装箱箱数为 {box_count}，超过 10 箱，切换到 Excel 上传流程"
-            )
+            debug(f"使用 Excel 上传装箱信息：箱数={box_count}，箱规={_amazon_box_details(shipment_data, box_count)}")
             kat_select_dropdown(
                 mode_dropdown_selector,
                 "FILE_UPLOAD",
@@ -2936,12 +4006,7 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
             download_dir = Path(
                 os.getenv(
                     "ZINIAO_STORE_DOWNLOAD_DIR",
-                    str(
-                        appdata_dir
-                        / "ziniaobrowserdatas"
-                        / "ziniao browser"
-                        / "CH亚马逊-杭杭"
-                    ),
+                    str(AMAZON_STORE_DOWNLOAD_DIR),
                 )
             )
             if not download_dir.is_dir():
@@ -3071,26 +4136,21 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
 
         step = "allocate-sku-box-quantities"
         debug_page_state("进入装箱数量填写步骤")
-        wait_css("[data-testid='sku-quantity-inputs']")
-        debug("装箱数量页等待 SKU 行加载完成，暂不读取分页")
-        wait_many(
-            "div[data-testid^='sku-row-']",
-            minimum=1,
-            timeout=wait_timeout,
-        )
-        debug("装箱数量页 SKU 行已加载，开始读取分页并批量填写")
+        wait_until(lambda d: packing_rows(d) or False, "装箱表单的 SKU 行尚未加载")
         reset_shipment_sku_page()
         pack_items_by_sku = {item["SKU"]: item for item in shipment_data}
         packed_skus = set()
         page, total_pages = 1, 1
         while len(packed_skus) < len(pack_items_by_sku):
+            current_rows = wait_until(
+                lambda d: packing_rows(d) or False, "装箱表单的 SKU 行尚未加载"
+            )
             page, total_pages = shipment_page_info(driver)
-            visible_skus = visible_shipment_skus(driver)
+            visible_skus = [sku for sku, _ in current_rows]
             page_items = [
-                item
-                for sku, item in pack_items_by_sku.items()
-                if sku not in packed_skus
-                and workflow_row_on_current_page(driver, sku)
+                pack_items_by_sku[sku]
+                for sku in visible_skus
+                if sku in pack_items_by_sku and sku not in packed_skus
             ]
             debug(
                 f"装箱数量页批处理：当前页={page}/{total_pages}，"
@@ -3103,10 +4163,7 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
                 if page >= total_pages:
                     missing = sorted(set(pack_items_by_sku) - packed_skus)
                     pause(f"装箱数量页最后一页仍未找到 SKU：{missing}")
-                first_visible_row = next(
-                    iter(visible_elements(driver, "div[data-testid^='sku-row-']")),
-                    None,
-                )
+                first_visible_row = current_rows[0][1]
                 if not click_shipment_pager(driver, "next"):
                     pause(f"装箱数量页无法点击下一页，当前页={page}/{total_pages}")
                 wait_shipment_page_change(page, first_visible_row, "装箱数量页翻页失败")
@@ -3196,10 +4253,7 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
                 )
 
             if len(packed_skus) < len(pack_items_by_sku) and page < total_pages:
-                first_visible_row = next(
-                    iter(visible_elements(driver, "div[data-testid^='sku-row-']")),
-                    None,
-                )
+                first_visible_row = current_rows[0][1]
                 if not click_shipment_pager(driver, "next"):
                     pause(f"装箱数量页批处理后无法翻页：当前页={page}/{total_pages}")
                 wait_shipment_page_change(page, first_visible_row, "装箱数量页批处理翻页失败")
@@ -3308,14 +4362,8 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
 
         step = "confirm-box-information"
         debug("全部箱规复选框已选中，准备确认装箱信息")
-        modal_confirm_selector = "kat-button[data-testid='modal-confirm-button']"
-        modal_confirm_host = wait_css(modal_confirm_selector)
-        multi_box_modal = closest_element(modal_confirm_host, "kat-modal")
-        kat_click(modal_confirm_selector)
-        wait_element_gone(
-            multi_box_modal,
-            "the multi-box form did not close after confirming box information",
-        )
+        if not confirm_web_packing():
+            return "keep_open"
         step = "review-after-box-confirmation"
         wait_packing_saved(f"{box_count} 箱", "Web 表单")
         if stop_before_submit:
@@ -3333,6 +4381,27 @@ def Work_Module(driver, shipment_data=None, stop_before_submit=False):
 
 
 if __name__ == "__main__":
+    from shipment_ide import no_arguments, start_batch
+
+    parser = argparse.ArgumentParser(description="按发货表或扫码装箱导出表创建亚马逊货件")
+    parser.add_argument("--workbook", type=Path, default=SHIPMENT_WORKBOOK_FILE, help="输入 XLSX 路径")
+    parser.add_argument("--mode", choices=SHIPMENT_MODES, help="air 为空运，sea 为海运")
+    parser.add_argument("--validate-only", action="store_true", help="只校验并显示装箱数据")
+    args = parser.parse_args()
+    ide_run = no_arguments()
+    try:
+        source_sha = hashlib.sha256(args.workbook.read_bytes()).hexdigest()
+        mode_key, selected_shipment_data, preview = _select_shipment(
+            args.workbook, mode=args.mode, offer_preview=ide_run,
+        )
+        shipment_label = SHIPMENT_MODES[mode_key]["label"]
+        if args.validate_only or preview:
+            print("装箱数据校验通过。")
+            raise SystemExit(0)
+        batch = start_batch(args.workbook, mode_key, expected_sha256=source_sha)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise SystemExit(str(error)) from error
+
     config_path = Path(__file__).with_name("config.yaml")
     client = None
     opened = None
@@ -3341,7 +4410,7 @@ if __name__ == "__main__":
     keep_browser_open = False
     inventory_handle = None
     try:
-        shipment_label, selected_shipment_data = choose_shipment_from_workbook()
+        lifecycle_debug(f"运行脚本：{Path(__file__).resolve()}；库存页面支持新旧 UI 自动识别")
         lifecycle_debug(
             f"已读取发货数据：方式={shipment_label}，SKU数="
             f"{len(selected_shipment_data)}，"
@@ -3363,7 +4432,7 @@ if __name__ == "__main__":
                 "ZINIAO_BROWSER_LIST_TIMEOUT and AMAZON_RPA_POLL_INTERVAL "
                 "must be positive"
             )
-        target_store_name = "CH亚马逊-杭杭"
+        target_store_name = ZINIAO_STORE_NAME
         stores = []
         browser_list_deadline = time.monotonic() + browser_list_timeout
         browser_list_attempt = 0
@@ -3447,8 +4516,8 @@ if __name__ == "__main__":
 
         opened = open_store_with_restarts()
         inventory_url = (
-            "https://sellercentral.amazon.com/myinventory/inventory?fulfilledBy=all"
-            "&page=1&pageSize=50&sort=last_updated&status=all&ref_=xx_invmgr_dnav_xx"
+            "https://sellercentral.amazon.com/amazonsell/manage-products?view=all"
+            "&pageSize=250&pageIndex=0&orderBy=CREATE_DATE&isOrderAscending=false&ref=myi"
         )
         driver, inventory_handle = client.open_url_with_reconnect(opened, inventory_url)
         lifecycle_debug(
@@ -3456,7 +4525,7 @@ if __name__ == "__main__":
             f"标签页数={len(driver.window_handles)}，标题={driver.title!r}"
         )
         print(
-            f"CH亚马逊-杭杭已打开，并已跳转到库存管理页；"
+            f"{target_store_name}已打开，并已跳转到库存管理页；"
             f"准备创建{shipment_label}货件。"
         )
         while True:
@@ -3465,6 +4534,7 @@ if __name__ == "__main__":
                 driver,
                 shipment_data=selected_shipment_data,
                 stop_before_submit=False,
+                batch=batch,
             )
             if result == "keep_open":
                 lifecycle_debug("工作流返回 keep_open，将保留浏览器")

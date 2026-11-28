@@ -8,3 +8,10 @@ ziniao:
     company: 'YOUR_COMPANY'
     username: 'YOUR_USERNAME'
     password: 'YOUR_PASSWORD'
+
+lingxing:
+  username: ''
+  password: ''
+kjtong:
+  username: ''
+  password: ''

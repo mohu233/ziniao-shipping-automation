@@ -1,0 +1,105 @@
+"""Read shipment declaration data from the shared product index."""
+
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from openpyxl import load_workbook
+
+
+PRODUCT_INDEX_FILE = Path(__file__).resolve().parent / "索引表.xlsx"
+# The SKU upload form has its own HSCode column and a separate declaration text field.
+DECLARATION_RULES = {
+    "连衣裙": ("6104430000", "6104490000", ("{name}", "女式")),
+    "毛衣": ("6110300090", "6110300090", ("女式", "非背心")),
+    "吊带": ("6110300090", "6110300090", ("女式", "背心")),
+    "长裤": ("6204630000", "6204599000", ("{name}", "女式")),
+    "衬衫": ("6206400000", "6204599000", ("{name}", "女式")),
+}
+INDEX_HEADERS = {
+    "SKU": "SKU",
+    "ASIN": "ASIN",
+    "FNSKU": "FNSKU",
+    "重量(KG)": "weight",
+    "材质": "material",
+    "成本(USD)": "cost",
+    "毛重": "weight_m",
+    "品名": "name",
+    "工艺": "workmanship",
+}
+
+
+def _cell_text(value):
+    return "" if value is None else str(value).strip()
+
+
+def load_product_index(path=PRODUCT_INDEX_FILE):
+    """Return index rows keyed by the exact SKU printed in the workbook."""
+    path = Path(path)
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheet = workbook["索引表"] if "索引表" in workbook else workbook.active
+        rows = sheet.iter_rows(values_only=True)
+        headers = tuple(_cell_text(value) for value in next(rows, ()))
+        invalid_headers = [header for header in INDEX_HEADERS if headers.count(header) != 1]
+        if invalid_headers:
+            raise ValueError(f"产品索引列缺失或重复（{path}）：{', '.join(invalid_headers)}")
+        columns = {key: headers.index(header) for header, key in INDEX_HEADERS.items()}
+        products = {}
+        row_numbers = {}
+        for row_number, row in enumerate(rows, start=2):
+            product = {key: _cell_text(row[column]) for key, column in columns.items()}
+            sku = product["SKU"]
+            if not sku:
+                if any(product.values()):
+                    raise ValueError(f"产品索引第 {row_number} 行有数据但缺少 SKU：{path}")
+                continue
+            if sku in products:
+                raise ValueError(f"产品索引 SKU 重复：{sku}（第 {row_numbers[sku]}、{row_number} 行）")
+            products[sku] = product
+            row_numbers[sku] = row_number
+        return products
+    finally:
+        workbook.close()
+
+
+def enrich_shipment_items(items, index_path=PRODUCT_INDEX_FILE):
+    """Join an entire shipment with complete, validated declaration data."""
+    products = load_product_index(index_path)
+    enriched = []
+    problems = []
+    for item in items:
+        sku = _cell_text(item.get("SKU"))
+        product = products.get(sku)
+        if product is None:
+            problems.append(f"{sku or '（空 SKU）'}：索引中无该 SKU")
+            continue
+
+        problems_for_sku = []
+        missing = [header for header, key in INDEX_HEADERS.items() if not product[key]]
+        if missing:
+            problems_for_sku.append(f"缺少 {', '.join(missing)}")
+        numbers = {}
+        for key, label in (("weight", "重量(KG)"), ("cost", "成本(USD)"), ("weight_m", "毛重")):
+            if not product[key]:
+                continue
+            try:
+                number = Decimal(product[key])
+                if not number.is_finite() or number <= 0:
+                    raise InvalidOperation
+                numbers[key] = number
+            except InvalidOperation:
+                problems_for_sku.append(f"{label}须为正数，当前为 {product[key]!r}")
+        if "weight" in numbers and "weight_m" in numbers and numbers["weight_m"] < numbers["weight"]:
+            problems_for_sku.append("毛重小于净重")
+
+        supplied_fnsku = _cell_text(item.get("FNSKU") or item.get("fnsku"))
+        if supplied_fnsku and product["FNSKU"] and supplied_fnsku != product["FNSKU"]:
+            problems_for_sku.append(f"FNSKU 不一致（发货表 {supplied_fnsku}，索引 {product['FNSKU']}）")
+        if problems_for_sku:
+            problems.append(f"{sku}：{'，'.join(problems_for_sku)}")
+        else:
+            enriched.append({**item, **product})
+
+    if problems:
+        raise ValueError("以下发货 SKU 的产品索引数据需要补齐或核对：\n" + "\n".join(problems))
+    return enriched
