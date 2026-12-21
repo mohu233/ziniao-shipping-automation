@@ -4,19 +4,21 @@ from hashlib import sha256
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from openpyxl import Workbook
 from xlwt import Workbook as XlsWorkbook
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
 
 from kjtong_fixture import _HTML
 from shipment_handoff import (
-    _batch_declaration, _batch_declaration_totals, _batch_result, _field_value_matches, _group_key,
+    _batch_declaration, _batch_declaration_totals, _batch_result, _close_verified_kjtong_editor,
+    _field_value_matches, _group_key,
     _missing_required_fields, _row_key,
     _table_rows, _verify_customs_codes, _verify_declaration_totals, align_declaration_items,
-    load_declaration, run_kjtong, validate_push,
+    load_declaration, run_kjtong, run_split_kjtong, validate_push,
 )
 from shipment_ide import batch_folder, bind_result, current_batch, start_batch
 from shipment_product_index import INDEX_HEADERS
@@ -274,9 +276,11 @@ class MergedDeclarationOrderTests(unittest.TestCase):
                          [group["mother_sku"] for group in self.groups])
         self.assertEqual(self.page.evaluate("state().drag"), 2)
 
-    def exercise_save(self, *, corrupt_on_reopen, additional_fields=None, optional_fields=()):
-        fba = "FBATEST001"
-        fields = {"目的国": "美国", "合同号码": fba, **(additional_fields or {})}
+    def exercise_save(self, *, corrupt_on_reopen, additional_fields=None, optional_fields=(),
+                      fbas=("FBATEST001",), contract_limit=None, corrupt_contract_on_reopen=False,
+                      blocking_editor=False):
+        shipments = {fba: ("TEST-MIT2", "MIT2 - 美国") for fba in fbas}
+        fields = {"目的国": "美国", "合同号码": "+".join(fbas), **(additional_fields or {})}
         raw = [
             {**row, "货号(SKU)": item["sku"], "条码(FNSKU)": item["fnsku"], "数量(QTY)": item["units"]}
             for group, row in reversed(list(zip(self.groups, self.merged))) for item in group["items"]
@@ -291,13 +295,38 @@ class MergedDeclarationOrderTests(unittest.TestCase):
             self.page.add_init_script("""document.addEventListener('dblclick', e => {
                 if (e.target.closest('#documents')) rows.reverse();
             });""")
+        if contract_limit is not None:
+            self.page.add_init_script(f"""document.addEventListener('click', e => {{
+                if (e.target.id === 'new-shipment') {{
+                    document.querySelector('[data-field="合同号码"] + input').maxLength = {contract_limit};
+                }}
+            }});""")
+        if corrupt_contract_on_reopen:
+            self.page.add_init_script("""document.addEventListener('dblclick', e => {
+                if (e.target.closest('#documents')) {
+                    document.querySelector('[data-field="合同号码"] + input').value = 'WRONG';
+                }
+            });""")
+        if blocking_editor:
+            self.page.add_init_script("""document.addEventListener('dblclick', e => {
+                if (!e.target.closest('#documents')) return;
+                const panel = document.querySelector('#dialog');
+                Object.assign(panel.style, {position: 'fixed', inset: '0', zIndex: '10',
+                                           overflow: 'auto', background: 'white'});
+                const close = document.createElement('button');
+                close.className = 'el-dialog__headerbtn';
+                close.setAttribute('aria-label', '关闭');
+                close.textContent = '×';
+                close.onclick = () => setTimeout(() => { panel.hidden = true; }, 150);
+                panel.prepend(close);
+            });""")
         with TemporaryDirectory() as temp, patch("shipment_handoff._upload_skus"), patch(
             "builtins.input", side_effect=AssertionError("齐全的 IDE 批次不应询问是否保存")
         ):
             packing = Path(temp) / "箱单.xlsx"
             packing.write_bytes(b"fixture")
             return run_kjtong(self.page, [packing], Path(temp) / "推送.xlsx", self.payload["enterprise"],
-                              {fba: ("TEST-AB10", "AB10 - 美国")}, self.groups, self.sites, {"box_count": 3},
+                              shipments, self.groups, self.sites, {"box_count": 3},
                               form_fields=fields, auto_save=True)
 
     def test_merged_order_is_persisted_and_verified_on_the_declaration_tab(self):
@@ -308,7 +337,50 @@ class MergedDeclarationOrderTests(unittest.TestCase):
 
     def test_incorrect_order_on_reopen_never_reports_success(self):
         with self.assertRaisesRegex(RuntimeError, "项号"):
-            self.exercise_save(corrupt_on_reopen=True)
+            self.exercise_save(corrupt_on_reopen=True, blocking_editor=True)
+        self.assertEqual(self.page.evaluate("[state().save, state().reopen]"), [1, 1])
+        self.assertTrue(self.page.get_by_role("dialog", name="编辑货件").is_visible())
+
+    def test_closing_the_verified_editor_unblocks_search_without_navigation(self):
+        self.assertTrue(self.exercise_save(corrupt_on_reopen=False, blocking_editor=True))
+        editor = self.page.get_by_role("dialog", name="编辑货件")
+        search = self.page.get_by_role("button", name="搜索", exact=True)
+        self.assertTrue(editor.is_visible())
+        with self.assertRaises(BrowserTimeout):
+            search.click(trial=True, timeout=400)
+        searches = self.page.evaluate("state().searches")
+        url = self.page.url
+
+        _close_verified_kjtong_editor(self.page)
+
+        self.assertTrue(editor.is_hidden())
+        search.click(timeout=2000)
+        self.assertEqual(self.page.url, url)
+        self.assertEqual(self.page.evaluate("state().searches"), searches + 1)
+
+    def test_short_contract_keeps_all_three_fba_ids_in_shipment_number(self):
+        fbas = ("FBATEST00001", "FBATEST00002", "FBATEST00003")
+        self.assertTrue(self.exercise_save(
+            corrupt_on_reopen=False, fbas=fbas, contract_limit=20,
+            additional_fields={"合同号码": fbas[0]},
+        ))
+        document = self.page.evaluate("state().document")
+        self.assertEqual(document["fba"], "+".join(fbas))
+        self.assertEqual(document["fields"]["合同号码"], fbas[0])
+        self.assertEqual(self.page.evaluate("state().reopen"), 1)
+
+    def test_contract_over_the_page_limit_is_not_saved(self):
+        fbas = ("FBATEST00001", "FBATEST00002", "FBATEST00003")
+        with self.assertRaisesRegex((ValueError, RuntimeError), "合同号"):
+            self.exercise_save(corrupt_on_reopen=False, fbas=fbas, contract_limit=20)
+        self.assertEqual(self.page.evaluate("state().save"), 0)
+
+    def test_wrong_contract_on_reopen_never_reports_success(self):
+        with self.assertRaisesRegex((ValueError, RuntimeError), "合同号"):
+            self.exercise_save(
+                corrupt_on_reopen=False, corrupt_contract_on_reopen=True,
+                additional_fields={"合同号码": "TEST-CONTRACT-01"},
+            )
         self.assertEqual(self.page.evaluate("[state().save, state().reopen]"), [1, 1])
 
     def test_save_leaves_the_arrival_port_blank(self):
@@ -374,6 +446,100 @@ class MergedDeclarationOrderTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     align_declaration_items(dialog, self.groups, self.sites)
                 self.assertEqual(self.page.evaluate("[state().drag, state().merge]"), [0, 0])
+
+
+class SplitKjtongTests(unittest.TestCase):
+    def setUp(self):
+        self.page = Mock()
+        self.push = Path("SKU推送.xlsx")
+        self.enterprise = "测试企业"
+        first_group = {**GROUP, "total_units": 2}
+        second_group = {**GROUP, "total_units": 3}
+        second_item = {**ITEM, "units": 3}
+        other_item = {"sku": "OTHER-Black-S", "fnsku": "X0OTHER001", "units": 4}
+        other_group = {**GROUP, "serial": 2, "mother_sku": "OTHER", "total_units": 4}
+        self.express = SimpleNamespace(
+            name="快递派",
+            shipments={"FBATESTEX1": ("快递派货件", "LIT3 - 美国")},
+            packing_paths=[Path("FBATESTEX1_装箱清单.xlsx")],
+            groups=[first_group],
+            sites={ITEM["sku"]: (first_group, ITEM)},
+            totals={"box_count": 1, "units": 2},
+            form_fields={"离境口岸": "盐田", "合同号码": "TEST-EXPRESS-01"},
+            declaration_totals={"amount_usd": Decimal("14.40")},
+        )
+        self.truck = SimpleNamespace(
+            name="卡派",
+            shipments={"FBATESTTR1": ("卡派货件", "ONT8 - 美国")},
+            packing_paths=[Path("FBATESTTR1_装箱清单.xlsx")],
+            groups=[second_group, other_group],
+            sites={ITEM["sku"]: (second_group, second_item), other_item["sku"]: (other_group, other_item)},
+            totals={"box_count": 2, "units": 7},
+            form_fields={"离境口岸": "南沙"},
+            declaration_totals={"amount_usd": Decimal("50.40")},
+        )
+
+    def create_call(self, order):
+        return call(
+            self.page, order.packing_paths, self.push, self.enterprise, order.shipments,
+            order.groups, order.sites, order.totals, form_fields=order.form_fields,
+            auto_save=True, declaration_totals=order.declaration_totals, upload_skus=False,
+        )
+
+    @patch("shipment_handoff._close_verified_kjtong_editor")
+    @patch("shipment_handoff.run_kjtong", return_value=True)
+    @patch("shipment_handoff._upload_skus")
+    @patch("shipment_handoff._existing_kjtong_shipment", return_value=False)
+    def test_shared_upload_and_separate_fba_and_declaration_data(self, existing, upload, create, close):
+        actions = Mock()
+        actions.attach_mock(create, "create")
+        actions.attach_mock(close, "close")
+        run_split_kjtong(self.page, self.push, self.enterprise, [self.express, self.truck])
+        self.assertEqual(existing.call_args_list, [
+            call(self.page, self.express.shipments), call(self.page, self.truck.shipments),
+        ])
+        upload.assert_called_once_with(self.page, self.push, 2)
+        self.assertEqual(create.call_args_list, [self.create_call(self.express), self.create_call(self.truck)])
+        self.assertEqual([step[0] for step in actions.mock_calls], ["create", "close", "create"])
+        close.assert_called_once_with(self.page)
+
+    @patch("shipment_handoff._close_verified_kjtong_editor")
+    @patch("shipment_handoff.run_kjtong", return_value=True)
+    @patch("shipment_handoff._upload_skus")
+    @patch("shipment_handoff._verify_saved_kjtong")
+    @patch("shipment_handoff._existing_kjtong_shipment", side_effect=[True, False])
+    def test_retry_verifies_the_saved_group_and_only_creates_the_remaining_group(
+        self, existing, verify, upload, create, close,
+    ):
+        run_split_kjtong(self.page, self.push, self.enterprise, [self.express, self.truck])
+        verify.assert_called_once_with(
+            self.page, self.express.shipments, self.express.totals,
+            self.express.groups, self.express.declaration_totals,
+            contract_number=self.express.form_fields["合同号码"],
+        )
+        close.assert_called_once_with(self.page)
+        upload.assert_called_once_with(self.page, self.push, 2)
+        self.assertEqual(create.call_args_list, [self.create_call(self.truck)])
+
+    @patch("shipment_handoff._close_verified_kjtong_editor")
+    @patch("shipment_handoff.run_kjtong", side_effect=ValueError("回读合同号码不一致"))
+    @patch("shipment_handoff._upload_skus")
+    @patch("shipment_handoff._existing_kjtong_shipment", return_value=False)
+    def test_failed_readback_does_not_close_the_editor_or_start_next_group(self, existing, upload, create, close):
+        with self.assertRaisesRegex(ValueError, "回读合同号码"):
+            run_split_kjtong(self.page, self.push, self.enterprise, [self.express, self.truck])
+        self.assertEqual(create.call_args_list, [self.create_call(self.express)])
+        close.assert_not_called()
+
+    @patch("shipment_handoff.run_kjtong")
+    @patch("shipment_handoff._upload_skus")
+    @patch("shipment_handoff._existing_kjtong_shipment",
+           side_effect=[False, RuntimeError("存在包含卡派 FBA 的跨组旧货件")])
+    def test_conflicting_existing_record_stops_both_groups_before_upload(self, existing, upload, create):
+        with self.assertRaisesRegex(RuntimeError, "跨组旧货件"):
+            run_split_kjtong(self.page, self.push, self.enterprise, [self.express, self.truck])
+        upload.assert_not_called()
+        create.assert_not_called()
 
 
 class ShipmentHandoffTaxTests(unittest.TestCase):

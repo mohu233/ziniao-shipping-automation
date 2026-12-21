@@ -14,6 +14,7 @@ PROJECT_FOLDER = PUSH_FOLDER.parent
 sys.path.insert(0, str(PROJECT_FOLDER))
 
 from shipment_product_index import DECLARATION_RULES, PRODUCT_INDEX_FILE, enrich_shipment_items
+from split_declaration import merge_declaration_sites, read_split_declarations
 
 
 PUSH_TEMPLATE_FILE = PUSH_FOLDER / "原件.xlsx"
@@ -135,13 +136,18 @@ def main(argv=None):
             folder = batch_folder(batch)
             args.workbook, args.mode = Path(batch["workbook"]), batch["mode"]
             args.output = folder / "SKU推送.xlsx"
-            customs, manifest_path = _batch_declaration(folder)
-            manifest, declaration_sites = load_declaration(manifest_path)
-            if Path(manifest["customs_file"]["path"]).resolve() != customs.resolve():
-                raise ValueError("报关项号清单引用了其他报关文件，请重新运行 002。")
             _, shipments = read_amazon_results(_batch_result(batch))
-            _batch_form_fields(customs, shipments, args.mode)
-            print(f"本票 {'+'.join(shipments)}，推送商品编号取自 {customs.name}")
+            if (folder / "分派报关.json").exists():
+                declarations = read_split_declarations(folder, shipments, args.mode, index_path=args.index)
+                declaration_sites = merge_declaration_sites([(declaration.name, declaration.sites) for declaration in declarations])
+                print(f"{'、'.join(declaration.name for declaration in declarations)}共用一份 SKU 上传文件。")
+            else:
+                customs, manifest_path = _batch_declaration(folder)
+                manifest, declaration_sites = load_declaration(manifest_path)
+                if Path(manifest["customs_file"]["path"]).resolve() != customs.resolve():
+                    raise ValueError("报关项号清单引用了其他报关文件，请重新运行 002。")
+                _batch_form_fields(customs, shipments, args.mode)
+                print(f"本票 {'+'.join(shipments)}，推送商品编号取自 {customs.name}")
         label, items = choose_shipment_from_workbook(args.workbook, mode=args.mode)
         if args.output.resolve() == args.workbook.resolve():
             raise ValueError("推送文件路径不能指向发货表")

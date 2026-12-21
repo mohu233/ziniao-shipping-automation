@@ -135,6 +135,21 @@ def _login_kjtong(page, url, ready, credentials, config_path):
     ready.wait_for(timeout=30000)
 
 
+def _open_lingxing_after_login(page, url):
+    if _is_login_page(page.url, "lingxing"):
+        page.wait_for_url(lambda current: _is_business_page(current, url), timeout=20000)
+    if page.url == url:
+        return
+    try:
+        page.goto(url, wait_until="domcontentloaded")
+    except BrowserError as error:
+        if "interrupted by another navigation" not in str(error).casefold():
+            raise
+        page.wait_for_url(lambda current: _is_business_page(current, url), timeout=20000)
+        if page.url != url:
+            page.goto(url, wait_until="domcontentloaded")
+
+
 def require_login(page, url, ready, site, credentials=None, *, config_path=None):
     page.goto(url)
     if site == "kjtong":
@@ -150,14 +165,12 @@ def require_login(page, url, ready, site, credentials=None, *, config_path=None)
     if credentials:
         try:
             if _put_credentials(page, site, credentials):
-                page.wait_for_url(lambda current: _is_business_page(current, url), timeout=12000)
-                if page.url != url:
-                    page.goto(url)
+                _open_lingxing_after_login(page, url)
                 ready.wait_for(timeout=6000)
                 return
         except BrowserError:
             print(f"{SITE_LABELS[site]}自动登录尚未完成，请查看网页提示。")
 
     input(f"请在流程浏览器完成{SITE_LABELS[site]}登录，确认成功后在终端按 Enter：")
-    page.goto(url)
+    _open_lingxing_after_login(page, url)
     ready.wait_for(timeout=20000)

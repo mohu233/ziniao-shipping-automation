@@ -18,21 +18,14 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from shipment_product_index import PRODUCT_INDEX_FILE, enrich_shipment_items
+from shipment_product_index import (
+    CUSTOMS_HS_CODES, DECLARATION_PLACEHOLDERS, PRODUCT_INDEX_FILE,
+    enrich_shipment_items, style_of_sku as _style_of,
+)
 
 
 TEMPLATE_FILE = Path(__file__).with_name("原件.xls")
 OUTPUT_FILE = Path(__file__).with_name("输出报关单.xls")
-# 沿用原报关工具中的申报规则。索引不含 HSCode，未知品名要先核实。
-CUSTOMS_HS_CODES = {
-    "连衣裙": "6104490000",
-    "毛衣": "6110300090",
-    "吊带": "6110300090",
-    "长裤": "6204630000",
-    "衬衫": "6206400000",
-}
-
-
 def usd_num_to_chinese(num) -> str:
     """
     外币金额转报关单中文大写（匹配截图样式：66.69 → 陆拾陆点陆玖元整）
@@ -84,17 +77,6 @@ def usd_num_to_chinese(num) -> str:
     # 拼接最终格式 + 强制末尾「元整」
     full_text = yuan_str + dec_str + "元整"
     return full_text
-
-
-def _style_of(sku_code: str) -> str:
-    """保留货号内部的横杠，兼容颜色紧接货号的 SKU。"""
-    sku = str(sku_code).strip()
-    style = re.match(
-        r"(?:[0-9]+-[0-9]+|[A-Za-z]+-[A-Za-z]?[0-9]+|"
-        r"[A-Za-z]+[0-9]+[A-Z]{1,2}(?=-)|[A-Za-z]+[0-9]+)",
-        sku,
-    )
-    return style.group() if style else sku.split("-", 1)[0]
 
 
 def merge_by_parent_sku(shipment_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -160,12 +142,11 @@ def _load_customs_items(shipment_data: list[dict[str, Any]], index_path: str | P
     if not shipment_data:
         raise ValueError("本次发货批次没有可生成报关资料的 SKU")
     items = enrich_shipment_items(shipment_data, index_path=index_path)
-    placeholders = {"-", "--", "—", "无", "未知", "待补", "待确认", "暂无", "n/a", "na", "none"}
     incomplete = []
     for item in items:
         missing = [
             label for field, label in (("name", "品名"), ("material", "材质"), ("workmanship", "工艺"))
-            if item[field].casefold() in placeholders
+            if item[field].casefold() in DECLARATION_PLACEHOLDERS
         ]
         if missing:
             incomplete.append(f"{item['SKU']} 缺少有效的{'、'.join(missing)}")

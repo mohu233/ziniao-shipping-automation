@@ -9,6 +9,7 @@ env/
 config.yaml
 网页登录配置.yaml
 .shipment-browser/
+.shipment-browser-lingxing/
 .idea/
 debug_artifacts/
 last_real_run.*

@@ -1,3 +1,4 @@
+from copy import deepcopy
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
@@ -8,7 +9,9 @@ from openpyxl import Workbook, load_workbook
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-generate_push = run_path(str(PROJECT / "推送文件" / "001.py"))["generate_push_file"]
+PUSH_SCRIPT = run_path(str(PROJECT / "推送文件" / "001.py"))
+generate_push = PUSH_SCRIPT["generate_push_file"]
+merge_declaration_sites = PUSH_SCRIPT["merge_declaration_sites"]
 
 
 class BatchPushTests(unittest.TestCase):
@@ -64,3 +67,46 @@ class BatchPushTests(unittest.TestCase):
             with self.subTest(items=items), self.assertRaises(ValueError):
                 self.generate(items, sites)
             self.assertEqual(self.output.read_bytes(), b"previous")
+
+    def test_split_declarations_produce_one_row_per_sku(self):
+        sku = self.item["SKU"]
+        second = {**self.item, "SKU": "TEST-Black-M", "FNSKU": "FNSKU-SECOND", "total": 1}
+        group = {**self.group, "hs_code": "6104490000"}
+        declarations = [
+            ("快递派", {sku: ({**group, "serial": 2, "total_units": 2}, {"units": 2, "fnsku": self.item["FNSKU"]})}),
+            ("卡派", {
+                sku: ({**group, "serial": 1, "total_units": 4}, {"units": 3, "fnsku": self.item["FNSKU"]}),
+                second["SKU"]: ({**group, "serial": 1, "total_units": 4}, {"units": 1, "fnsku": second["FNSKU"]}),
+            }),
+        ]
+        original = deepcopy(declarations)
+        sites = merge_declaration_sites(declarations)
+        self.assertEqual(declarations, original)
+        self.assertEqual({key: item["units"] for key, (_, item) in sites.items()}, {sku: 5, second["SKU"]: 1})
+        self.generate([self.item, second], sites)
+        book = load_workbook(self.output, read_only=True, data_only=True)
+        try:
+            rows = book["SKU导入模板"].iter_rows(min_row=3, values_only=True)
+            self.assertEqual([row[1] for row in rows if row[1]], [sku, second["SKU"]])
+        finally:
+            book.close()
+
+    def test_split_declarations_reject_conflicting_sku_details(self):
+        sku = self.item["SKU"]
+        group = {**self.group, "hs_code": "6104490000"}
+        item = {"units": 5, "fnsku": self.item["FNSKU"]}
+        previous = {sku: (group, item)}
+        conflicts = (
+            ({"hs_code": "6104430000"}, {}),
+            ({"mother_sku": "OTHER"}, {}),
+            ({"product_name": "衬衫"}, {}),
+            ({"workmanship": "梭织"}, {}),
+            ({"material": "100%棉"}, {}),
+            ({"unit_price_usd": "4.64"}, {}),
+            ({}, {"fnsku": "FNSKU-OTHER"}),
+        )
+        for group_change, item_change in conflicts:
+            with self.subTest(group=group_change, item=item_change):
+                current = {sku: ({**group, **group_change}, {**item, **item_change})}
+                with self.assertRaises(ValueError):
+                    merge_declaration_sites([("快递派", previous), ("卡派", current)])

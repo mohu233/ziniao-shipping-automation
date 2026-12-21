@@ -2,11 +2,21 @@
 
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import re
 
 from openpyxl import load_workbook
 
 
 PRODUCT_INDEX_FILE = Path(__file__).resolve().parent / "索引表.xlsx"
+# Existing invoice and customs mapping. The separate SKU upload list has its own HSCode column.
+CUSTOMS_HS_CODES = {
+    "连衣裙": "6104490000",
+    "毛衣": "6110300090",
+    "吊带": "6110300090",
+    "长裤": "6204630000",
+    "衬衫": "6206400000",
+}
+DECLARATION_PLACEHOLDERS = {"-", "--", "—", "无", "未知", "待补", "待确认", "暂无", "n/a", "na", "none"}
 # The SKU upload form has its own HSCode column and a separate declaration text field.
 DECLARATION_RULES = {
     "连衣裙": ("6104430000", "6104490000", ("{name}", "女式")),
@@ -30,6 +40,17 @@ INDEX_HEADERS = {
 
 def _cell_text(value):
     return "" if value is None else str(value).strip()
+
+
+def style_of_sku(sku_code: str) -> str:
+    """保留货号内部的横杠，兼容颜色紧接货号的 SKU。"""
+    sku = str(sku_code).strip()
+    style = re.match(
+        r"(?:[0-9]+-[0-9]+|[A-Za-z]+-[A-Za-z]?[0-9]+|"
+        r"[A-Za-z]+[0-9]+[A-Z]{1,2}(?=-)|[A-Za-z]+[0-9]+)",
+        sku,
+    )
+    return style.group() if style else sku.split("-", 1)[0]
 
 
 def load_product_index(path=PRODUCT_INDEX_FILE):
@@ -62,9 +83,10 @@ def load_product_index(path=PRODUCT_INDEX_FILE):
         workbook.close()
 
 
-def enrich_shipment_items(items, index_path=PRODUCT_INDEX_FILE):
-    """Join an entire shipment with complete, validated declaration data."""
+def enrich_shipment_items(items, index_path=PRODUCT_INDEX_FILE, *, required_fields=None):
+    """Join an entire shipment with the index fields required by the caller."""
     products = load_product_index(index_path)
+    required = set(INDEX_HEADERS.values() if required_fields is None else required_fields)
     enriched = []
     problems = []
     for item in items:
@@ -75,12 +97,12 @@ def enrich_shipment_items(items, index_path=PRODUCT_INDEX_FILE):
             continue
 
         problems_for_sku = []
-        missing = [header for header, key in INDEX_HEADERS.items() if not product[key]]
+        missing = [header for header, key in INDEX_HEADERS.items() if key in required and not product[key]]
         if missing:
             problems_for_sku.append(f"缺少 {', '.join(missing)}")
         numbers = {}
         for key, label in (("weight", "重量(KG)"), ("cost", "成本(USD)"), ("weight_m", "毛重")):
-            if not product[key]:
+            if key not in required or not product[key]:
                 continue
             try:
                 number = Decimal(product[key])

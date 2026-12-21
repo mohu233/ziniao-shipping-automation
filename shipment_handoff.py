@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 import json
-from os import getenv
 from pathlib import Path
 import re
 from time import monotonic, sleep
 
 from openpyxl import load_workbook
-from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
+from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout, sync_playwright
 
 from lingxing_packing_list import read_packing_list
 from shipment_browser_login import require_login as _require_login
@@ -24,6 +24,7 @@ SHIPMENT_PAGE = "https://ctp.kjtong.com/#/FBADocument"
 FBA_ID = re.compile(r"FBA[A-Z0-9]+")
 STA_ID = re.compile(r"wf[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 BROWSER_PROFILE = Path(__file__).with_name(".shipment-browser")
+LINGXING_PROFILE = Path(__file__).with_name(".shipment-browser-lingxing")
 OMITTED_KJTONG_PORT_FIELDS = {"指运港", "运抵港"}
 
 
@@ -91,13 +92,18 @@ def _group_key(group):
     )
 
 
-def load_declaration(path):
+def load_declaration(path, *, customs_file=None):
     manifest = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    if manifest.get("schema_version") != 1 or not manifest.get("groups"):
-        raise ValueError("本票报关项号资料不完整，请重新运行 002。")
-    customs_path = Path(manifest["customs_file"]["path"])
+    sites = _declaration_sites(manifest)
+    customs_path = Path(customs_file if customs_file is not None else manifest["customs_file"]["path"])
     if not customs_path.is_file():
         raise ValueError(f"找不到项号清单引用的报关单：{customs_path}")
+    return manifest, sites
+
+
+def _declaration_sites(manifest):
+    if manifest.get("schema_version") != 1 or not manifest.get("groups"):
+        raise ValueError("本票报关项号资料不完整，请重新运行 002。")
     groups = manifest["groups"]
     if any(not re.fullmatch(r"[0-9]{10}", str(g["hs_code"])) for g in groups):
         raise ValueError("报关项号清单中的商品编号须为十位数字，请核对 002。")
@@ -120,7 +126,7 @@ def load_declaration(path):
     totals = manifest["totals"]
     if len(sites) != totals["sku_count"] or sum(i["units"] for _, i in sites.values()) != totals["units"]:
         raise ValueError("报关清单的总件数或 SKU 数不一致")
-    return manifest, sites
+    return sites
 
 
 def validate_push(path, sites, enterprise=None):
@@ -169,7 +175,7 @@ def validate_push(path, sites, enterprise=None):
         workbook.close()
 
 
-def validate_packing(paths, shipments, sites, totals, *, require_fba_id=False):
+def validate_packing(paths, shipments, sites, totals, *, require_fba_id=False, source_name="报关批次"):
     quantities = Counter()
     box_count = 0
     known_fbas = set()
@@ -196,13 +202,13 @@ def validate_packing(paths, shipments, sites, totals, *, require_fba_id=False):
         diffs = sorted(set(quantities) | set(expected))
         diffs = [f"{sku} {fnsku} {quantities[sku, fnsku]}/{expected[sku, fnsku]}"
                  for sku, fnsku in diffs if quantities[sku, fnsku] != expected[sku, fnsku]]
-        raise ValueError(f"装箱单与报关批次不一致。箱数 {box_count}/{totals['box_count']}。{'、'.join(diffs[:12])}")
+        raise ValueError(f"装箱单与{source_name}不一致。箱数 {box_count}/{totals['box_count']}。{'、'.join(diffs[:12])}")
     expected_boxes = defaultdict(list)
     for sku, (_, item) in sites.items():
         for box, units in item["packing"].items():
             expected_boxes[box].append((sku, item["fnsku"], units))
     if contents != Counter(tuple(sorted(items)) for items in expected_boxes.values()):
-        raise ValueError("领星装箱单的逐箱 SKU 和数量与报关批次不一致")
+        raise ValueError(f"领星装箱单的逐箱 SKU 和数量与{source_name}不一致")
     return box_count
 
 
@@ -677,6 +683,10 @@ def _fill_shipment_fields(page, dialog, fields):
         control = item.locator("input:not([type=hidden]):visible, textarea:visible")
         if control.count() != 1:
             raise ValueError(f"跨境通当前表单无法唯一定位字段 {label}")
+        if label == "合同号码":
+            limit = control.get_attribute("maxlength")
+            if limit and limit.isdecimal() and len(value) > int(limit):
+                raise ValueError(f"跨境通合同号码最多 {limit} 个字符，本票报关单为 {len(value)} 个。请核对短号草单。")
         country = _form_item(dialog, "目的国").locator("input:visible").input_value() if label == "指运港" else ""
         custom_list = item.locator(".infinite-list-wrapper")
         if not custom_list.is_visible() and _field_value_matches(label, value, control.input_value(), country=country):
@@ -765,9 +775,10 @@ def _missing_required_fields(dialog):
 
 
 def run_kjtong(page, paths, push, enterprise, shipments, groups, sites, totals, *,
-               form_fields=None, auto_save=False, declaration_totals=None):
+               form_fields=None, auto_save=False, declaration_totals=None, upload_skus=True):
     document_id = "+".join(shipments)
-    _upload_skus(page, push, len(sites))
+    if upload_skus:
+        _upload_skus(page, push, len(sites))
     page.goto(SHIPMENT_PAGE)
     for fba in shipments:
         if _matching_document_cells(page, fba):
@@ -794,7 +805,8 @@ def run_kjtong(page, paths, push, enterprise, shipments, groups, sites, totals, 
             input("请在货件页面选择本票目的国，然后按回车导入装箱单。")
             if not country_input.input_value().strip():
                 raise ValueError("目的国为空，装箱单尚未导入")
-    fields["合同号码"] = document_id
+    fields.setdefault("合同号码", document_id)
+    _fill_shipment_fields(page, dialog, {"合同号码": fields["合同号码"]})
     dialog.locator("input[type=file].el-upload__input").set_input_files([str(p.resolve()) for p in paths])
     _wait_until(lambda: _table_rows(dialog), "跨境通装箱单导入后未出现申报数据")
     _fill_shipment_fields(page, dialog, fields)
@@ -829,19 +841,139 @@ def run_kjtong(page, paths, push, enterprise, shipments, groups, sites, totals, 
         _verify_declaration_totals(dialog, declaration_totals)
     dialog.get_by_role("button", name="保存", exact=True).click()
     dialog.wait_for(state="hidden", timeout=25000)
+    _verify_saved_kjtong(page, shipments, totals, groups, declaration_totals, contract_number=fields["合同号码"])
+    return True
+
+
+def _verify_saved_kjtong(page, shipments, totals, groups, declaration_totals, *, contract_number=None):
+    document_id = "+".join(shipments)
     matches = _matching_document_cells(page, next(iter(shipments)))
     exact = [cell for cell in matches if _document_fba_ids(cell.inner_text()) == tuple(shipments)]
     if len(exact) != 1:
-        raise RuntimeError("保存后没有唯一找到本批货件，请回查后再重试")
+        raise RuntimeError(f"未能唯一定位跨境通货件 {document_id}，请回查后再重试")
     exact[0].dblclick()
     reopened = page.get_by_role("dialog", name=re.compile(r"^编辑货件"))
+    if contract_number is not None:
+        reopened.wait_for(state="visible")
+        value = _form_item(reopened, "合同号码").locator("input:visible, textarea:visible").input_value()
+        if not _field_value_matches("合同号码", contract_number, value):
+            raise ValueError(f"跨境通合同号码回读为 {value!r}，与报关单的 {contract_number!r} 不一致。")
     _select_declaration_tab(reopened)
     _verify_editor_shipment(reopened, document_id, totals["box_count"])
     _wait_until(lambda: _all_match(reopened, groups), "保存后回读的申报项号或商品明细不一致，请核对原货件", seconds=5)
     _verify_customs_codes(reopened, groups)
     if declaration_totals is not None:
         _verify_declaration_totals(reopened, declaration_totals)
-    return True
+
+
+def _close_verified_kjtong_editor(page):
+    """Return to the shipment list after a successful, read-only verification."""
+    editor = page.get_by_role("dialog", name=re.compile(r"^编辑货件")).filter(visible=True)
+    search = page.get_by_role("button", name=re.compile("搜索"))
+    try:
+        if editor.count():
+            close = editor.locator("button.el-dialog__headerbtn, button.el-drawer__close-btn").filter(visible=True)
+            if not close.count():
+                close = editor.get_by_role("button", name=re.compile(r"^(关闭|Close)$", re.I)).filter(visible=True)
+            if close.count():
+                close.first.click(timeout=5000)
+            else:
+                page.keyboard.press("Escape")
+            editor.wait_for(state="hidden", timeout=8000)
+        # An animated backdrop can still intercept the click after the editor is hidden.
+        search.click(trial=True, timeout=8000)
+    except BrowserTimeout:
+        # Re-entering the same fragment URL can leave the old overlay mounted.
+        # This editor was only reopened to read an already saved document.
+        try:
+            page.reload(wait_until="domcontentloaded", timeout=15000)
+            search.click(trial=True, timeout=8000)
+        except BrowserTimeout as error:
+            raise RuntimeError("上一票已核对，但货件列表尚不能操作。请关闭编辑弹窗后重新运行 005。") from error
+
+
+@dataclass(frozen=True)
+class SplitKjtongOrder:
+    name: str
+    shipments: dict
+    packing_paths: list[Path]
+    groups: list[dict]
+    sites: dict
+    totals: dict
+    form_fields: dict
+    declaration_totals: dict
+
+
+def prepare_split_kjtong(folder, amazon_result, mode, push):
+    from split_declaration import merge_declaration_sites, read_split_declarations
+
+    workflow, shipments = read_amazon_results(amazon_result)
+    declarations = read_split_declarations(folder, shipments, mode)
+    shared_sites = merge_declaration_sites([(declaration.name, declaration.sites) for declaration in declarations])
+    enterprise = validate_push(push, shared_sites)
+    paths = _packing_paths(_packing_dir(amazon_result, workflow), shipments)
+    missing = [fba for fba, path in paths.items() if not path.is_file()]
+    if missing:
+        raise ValueError(f"缺少领星装箱单（{'、'.join(missing)}），请先运行 004。")
+
+    orders = []
+    for declaration in declarations:
+        packing_paths = [paths[fba] for fba in declaration.shipments]
+        totals = declaration.manifest["totals"]
+        validate_packing(packing_paths, declaration.shipments, declaration.sites, totals, require_fba_id=True)
+        fields = _batch_form_fields(declaration.customs, declaration.shipments, mode,
+                                    allowed_contract_numbers=(declaration.contract_number,))
+        weights_and_amount = _batch_declaration_totals(declaration.customs, declaration.manifest)
+        orders.append(SplitKjtongOrder(
+            declaration.name, declaration.shipments, packing_paths, declaration.manifest["groups"],
+            declaration.sites, totals, fields, weights_and_amount,
+        ))
+        print(f"{declaration.name}：{len(declaration.shipments)} 个 FBA，{totals['box_count']} 箱、{totals['units']} 件，文件已核对。")
+    return enterprise, orders
+
+
+def _existing_kjtong_shipment(page, shipments):
+    page.goto(SHIPMENT_PAGE)
+    expected = tuple(shipments)
+    found = False
+    for fba in shipments:
+        matches = _matching_document_cells(page, fba)
+        if not matches:
+            continue
+        if len(matches) != 1 or _document_fba_ids(matches[0].inner_text()) != expected:
+            raise RuntimeError(f"跨境通已有其他记录包含 {fba}，请确认原货件归属后再运行 005。")
+        found = True
+    return found
+
+
+def run_split_kjtong(page, push, enterprise, orders):
+    pending = []
+    for order in orders:
+        if _existing_kjtong_shipment(page, order.shipments):
+            _verify_saved_kjtong(
+                page, order.shipments, order.totals, order.groups, order.declaration_totals,
+                contract_number=order.form_fields.get("合同号码") or "+".join(order.shipments),
+            )
+            print(f"{order.name}已存在，回读核对通过：{'+'.join(order.shipments)}")
+            _close_verified_kjtong_editor(page)
+        else:
+            pending.append(order)
+    if not pending:
+        return
+
+    _upload_skus(page, push, len({sku for order in orders for sku in order.sites}))
+    for position, order in enumerate(pending):
+        print(f"正在办理{order.name}：{'+'.join(order.shipments)}，合同号码 {order.form_fields.get('合同号码') or '+'.join(order.shipments)}")
+        saved = run_kjtong(
+            page, order.packing_paths, push, enterprise, order.shipments, order.groups, order.sites, order.totals,
+            form_fields=order.form_fields, auto_save=True, declaration_totals=order.declaration_totals,
+            upload_skus=False,
+        )
+        if not saved:
+            raise RuntimeError(f"{order.name}未完成保存，流程已暂停。")
+        print(f"{order.name}已保存并回读核对：{'+'.join(order.shipments)}")
+        if position + 1 < len(pending):
+            _close_verified_kjtong_editor(page)
 
 
 def _packing_dir(amazon_result, workflow):
@@ -860,6 +992,8 @@ def _batch_result(batch):
 
 
 def _batch_declaration(folder):
+    if (folder / "分派报关.json").exists():
+        raise ValueError("本批已按配送方式拆分报关，请按快递派、卡派分别办理，并使用各分组目录内的报关单和项号。")
     final = folder / "正式报关单.xls"
     confirmed = folder / "报关项号.json"
     if final.exists() or confirmed.exists():
@@ -907,15 +1041,26 @@ def _batch_declaration_totals(customs, manifest):
         book.release_resources()
 
 
-def _batch_form_fields(customs, shipments, mode):
+def _batch_form_fields(customs, shipments, mode, *, allowed_contract_numbers=None):
     import xlrd
 
     book = xlrd.open_workbook(str(customs), on_demand=True)
     try:
         sheet = book.sheet_by_name("报关单")
-        if str(sheet.cell_value(9, 0)).strip() != "+".join(shipments):
-            raise ValueError("报关单合同号码与本票 FBA 号不一致，请核对后重新运行 002。")
-        fields = {"运输方式": {"sea": "2 - 水路运输", "air": "5 - 航空运输"}[mode]}
+        number = str(sheet.cell_value(9, 0)).strip()
+        expected = allowed_contract_numbers if allowed_contract_numbers is not None else ("+".join(shipments),)
+        if number not in expected:
+            raise ValueError("报关单合同号码与本票合同号记录不一致，请核对后重新运行 002。")
+        if allowed_contract_numbers is not None:
+            if "合同" not in book.sheet_names():
+                raise ValueError("报关单缺少合同页，请核对 002。")
+            contract = book.sheet_by_name("合同")
+            if contract.nrows <= 5 or contract.ncols <= 6 or str(contract.cell_value(5, 6)).strip() != number:
+                raise ValueError("报关单与合同页的合同号码不一致，请核对 002。")
+        fields = {
+            "合同号码": number,
+            "运输方式": {"sea": "2 - 水路运输", "air": "5 - 航空运输"}[mode],
+        }
         for label, row, col in (("目的国", 9, 6), ("离境口岸", 9, 14),
                                 ("成交方式", 11, 8), ("币种", 21, 8)):
             value = str(sheet.cell_value(row, col)).strip()
@@ -952,7 +1097,7 @@ def download_lingxing_main(argv=None):
     parser.add_argument("--store", help="货件尚未同步时使用的领星店铺全名")
     parser.add_argument("--created-on", type=date.fromisoformat, help="领星货件查询起始日期，YYYY-MM-DD")
     parser.add_argument("--output-dir", type=Path, help="装箱单输出目录，默认在结果表旁按 STA 归档")
-    parser.add_argument("--profile", type=Path, default=BROWSER_PROFILE)
+    parser.add_argument("--profile", type=Path, default=LINGXING_PROFILE, help="004 专用的 Chrome 用户目录")
     parser.add_argument("--login-config", type=Path, help="账号配置，默认使用项目根目录的 config.yaml")
     args = parser.parse_args(argv)
     if ide_run:
@@ -960,7 +1105,7 @@ def download_lingxing_main(argv=None):
             args.amazon_result = _batch_result(current_batch())
         except (OSError, ValueError, RuntimeError) as error:
             parser.exit(1, f"{error}\n")
-        args.store = getenv("LINGXING_STORE_NAME")
+        args.store = "亚马逊C-US 美国"
 
     workflow, shipments = read_amazon_results(args.amazon_result)
     folder = args.output_dir or _packing_dir(args.amazon_result, workflow)
@@ -974,7 +1119,15 @@ def download_lingxing_main(argv=None):
     if needs_download:
         print(f"正在下载领星装箱单，FBA {'、'.join(shipments)}")
         with sync_playwright() as pw:
-            context = pw.chromium.launch_persistent_context(str(args.profile.resolve()), channel="chrome", headless=False)
+            profile = args.profile.resolve()
+            try:
+                context = pw.chromium.launch_persistent_context(str(profile), channel="chrome", headless=False)
+            except BrowserError as error:
+                detail = str(error)
+                if re.search(r"exitCode=21\b|ProcessSingleton|profile is in use", detail, flags=re.I):
+                    parser.exit(1, f"无法启动 004：Chrome 用户目录正在使用（{profile}）。"
+                                   "请结束同目录的 004 会话后重试，或用 --profile 指定独立目录。\n")
+                raise
             try:
                 page = context.pages[0] if context.pages else context.new_page()
                 _download_packing_lists(
@@ -1016,17 +1169,38 @@ def main(argv=None, *, cross_border_only=False):
     parser.add_argument("--profile", type=Path, default=BROWSER_PROFILE)
     parser.add_argument("--login-config", type=Path, help="账号配置，默认使用项目根目录的 config.yaml")
     args = parser.parse_args(argv)
+    split_orders = None
     if ide_run:
         try:
             batch = current_batch()
             folder = batch_folder(batch)
             args.amazon_result = _batch_result(batch)
-            customs, args.customs_manifest = _batch_declaration(folder)
             args.push = folder / "SKU推送.xlsx"
             if not args.push.is_file():
                 raise ValueError("本票尚无 SKU 推送文件，请先运行 003。")
+            if (folder / "分派报关.json").exists():
+                args.company, split_orders = prepare_split_kjtong(folder, args.amazon_result, batch["mode"], args.push)
+            else:
+                customs, args.customs_manifest = _batch_declaration(folder)
         except (OSError, ValueError, RuntimeError) as error:
             parser.exit(1, f"{error}\n")
+    if split_orders is not None:
+        with sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(str(args.profile.resolve()), channel="chrome", headless=False)
+            page = context.pages[0] if context.pages else context.new_page()
+            try:
+                _require_login(
+                    page, SKU_PAGE, page.get_by_role("button", name=re.compile("批量导入")),
+                    "kjtong", config_path=args.login_config,
+                )
+                run_split_kjtong(page, args.push, args.company, split_orders)
+            except Exception as error:
+                print(f"流程停在当前页面。{error}")
+                input("核对页面后按 Enter 结束：")
+                raise
+            else:
+                input("按 Enter 关闭流程浏览器：")
+        return
     workflow, shipments = read_amazon_results(args.amazon_result)
     manifest, sites = load_declaration(args.customs_manifest)
     args.company = validate_push(args.push, sites, args.company)
