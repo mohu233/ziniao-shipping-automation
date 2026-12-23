@@ -20,7 +20,10 @@ HEADERS += \
 FORMS += \
     mainwindow.ui
 
-RESOURCES += customs.qrc
+RESOURCES += customs.qrc app.qrc
+
+# Use a relative ICO path because windres cannot read the generated Unicode path.
+win32:RC_FILE = assets/shipping-workbench.rc
 
 # Default rules for deployment.
 qnx: target.path = /tmp/$${TARGET}/bin

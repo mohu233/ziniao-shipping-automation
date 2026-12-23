@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/app">
+        <file alias="shipping-workbench.png">assets/shipping-workbench.png</file>
+    </qresource>
+</RCC>
