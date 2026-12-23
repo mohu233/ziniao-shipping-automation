@@ -83,6 +83,35 @@ def load_product_index(path=PRODUCT_INDEX_FILE):
         workbook.close()
 
 
+def shipment_index_issues(item, product, *, required_fields=None):
+    """Explain why one scanned item cannot use its matching index row."""
+    if product is None:
+        return ["索引中无该 SKU"]
+    required = set(INDEX_HEADERS.values() if required_fields is None else required_fields)
+    problems = []
+    missing = [header for header, key in INDEX_HEADERS.items() if key in required and not product[key]]
+    if missing:
+        problems.append(f"缺少 {', '.join(missing)}")
+    numbers = {}
+    for key, label in (("weight", "重量(KG)"), ("cost", "成本(USD)"), ("weight_m", "毛重")):
+        if key not in required or not product[key]:
+            continue
+        try:
+            number = Decimal(product[key])
+            if not number.is_finite() or number <= 0:
+                raise InvalidOperation
+            numbers[key] = number
+        except InvalidOperation:
+            problems.append(f"{label}须为正数，当前为 {product[key]!r}")
+    if "weight" in numbers and "weight_m" in numbers and numbers["weight_m"] < numbers["weight"]:
+        problems.append("毛重小于净重")
+
+    supplied_fnsku = _cell_text(item.get("FNSKU") or item.get("fnsku"))
+    if supplied_fnsku and product["FNSKU"] and supplied_fnsku != product["FNSKU"]:
+        problems.append(f"FNSKU 不一致（发货表 {supplied_fnsku}，索引 {product['FNSKU']}）")
+    return problems
+
+
 def enrich_shipment_items(items, index_path=PRODUCT_INDEX_FILE, *, required_fields=None):
     """Join an entire shipment with the index fields required by the caller."""
     products = load_product_index(index_path)
@@ -92,33 +121,9 @@ def enrich_shipment_items(items, index_path=PRODUCT_INDEX_FILE, *, required_fiel
     for item in items:
         sku = _cell_text(item.get("SKU"))
         product = products.get(sku)
-        if product is None:
-            problems.append(f"{sku or '（空 SKU）'}：索引中无该 SKU")
-            continue
-
-        problems_for_sku = []
-        missing = [header for header, key in INDEX_HEADERS.items() if key in required and not product[key]]
-        if missing:
-            problems_for_sku.append(f"缺少 {', '.join(missing)}")
-        numbers = {}
-        for key, label in (("weight", "重量(KG)"), ("cost", "成本(USD)"), ("weight_m", "毛重")):
-            if key not in required or not product[key]:
-                continue
-            try:
-                number = Decimal(product[key])
-                if not number.is_finite() or number <= 0:
-                    raise InvalidOperation
-                numbers[key] = number
-            except InvalidOperation:
-                problems_for_sku.append(f"{label}须为正数，当前为 {product[key]!r}")
-        if "weight" in numbers and "weight_m" in numbers and numbers["weight_m"] < numbers["weight"]:
-            problems_for_sku.append("毛重小于净重")
-
-        supplied_fnsku = _cell_text(item.get("FNSKU") or item.get("fnsku"))
-        if supplied_fnsku and product["FNSKU"] and supplied_fnsku != product["FNSKU"]:
-            problems_for_sku.append(f"FNSKU 不一致（发货表 {supplied_fnsku}，索引 {product['FNSKU']}）")
+        problems_for_sku = shipment_index_issues(item, product, required_fields=required)
         if problems_for_sku:
-            problems.append(f"{sku}：{'，'.join(problems_for_sku)}")
+            problems.append(f"{sku or '（空 SKU）'}：{'，'.join(problems_for_sku)}")
         else:
             enriched.append({**item, **product})
 

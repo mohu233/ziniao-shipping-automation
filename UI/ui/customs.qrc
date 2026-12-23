@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/customs">
+        <file>customs_workbench.py</file>
+    </qresource>
+</RCC>

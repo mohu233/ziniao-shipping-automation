@@ -68,6 +68,10 @@ class ZiNiaoConfig:
         )
 
 
+class ZiNiaoAuthorizationRequired(RuntimeError):
+    """The configured account needs manual sign-in in the desktop client."""
+
+
 class ZiNiaoClient:
     def __init__(self, config: ZiNiaoConfig):
         self.config = config
@@ -101,7 +105,10 @@ class ZiNiaoClient:
                 f"本地接口业务失败：动作={action}，statusCode="
                 f"{result.get('statusCode')!r}"
             )
-            raise RuntimeError(f"ZiNiao {action} failed: {json.dumps(result, ensure_ascii=False)}")
+            failure = f"ZiNiao {action} failed: {json.dumps(result, ensure_ascii=False)}"
+            if str(result.get("statusCode")) == "-10003":
+                raise ZiNiaoAuthorizationRequired(failure)
+            raise RuntimeError(failure)
         lifecycle_debug(
             f"本地接口业务成功：动作={action}，statusCode={result.get('statusCode')!r}"
         )
@@ -1016,6 +1023,7 @@ def save_confirmed_shipments(
     *,
     sta_workflow_id: str | None = None,
     tracking_numbers: dict[str, str] | None = None,
+    overwrite: bool = True,
 ) -> Path:
     from openpyxl import Workbook
 
@@ -1056,7 +1064,10 @@ def save_confirmed_shipments(
         temporary_path = Path(temporary.name)
     try:
         workbook.save(temporary_path)
-        temporary_path.replace(path)
+        if overwrite:
+            temporary_path.replace(path)
+        else:
+            os.link(temporary_path, path)
     finally:
         workbook.close()
         temporary_path.unlink(missing_ok=True)
@@ -1576,7 +1587,7 @@ def _checked_restock_bridge(url: str, skus: list[str]) -> str:
 
 
 def Work_Module(
-    driver, shipment_data=None, stop_before_submit=False, *, resume_sta_id=None, batch=None
+    driver, shipment_data=None, stop_before_submit=False, *, resume_sta_id=None, batch=None, qt_event=None
 ):
     """Prepare a shipment, inspect the minimum-split FC, and ask what to do."""
     from datetime import datetime
@@ -3096,6 +3107,13 @@ def Work_Module(
             return True
 
         print(f"亚马逊装箱警告：\n{state[1] or '请查看装箱表单内的警告详情。'}", flush=True)
+        if qt_event is not None:
+            qt_event("packing_warning", message=state[1] or "请查看亚马逊装箱警告。")
+            try:
+                input("请在浏览器核对装箱警告。按 Enter 结束自动化并保留浏览器：")
+            except EOFError:
+                pass
+            return False
         try:
             decision = input(
                 "核对实际箱规后，输入 y 忽略警告并确认；直接回车保留表单："
@@ -3360,6 +3378,7 @@ def Work_Module(
 
     def finish_after_packing():
         nonlocal step
+        draft_sta = ""
 
         def export_confirmed(shipments):
             nonlocal step
@@ -3393,13 +3412,28 @@ def Work_Module(
             else:
                 print(f"STA 任务号：{sta_workflow_id}")
 
+            fbas = [shipment[0] for shipment in shipments]
             try:
-                path = save_confirmed_shipments(shipments, sta_workflow_id=sta_workflow_id)
-            except OSError as error:
+                if qt_event is not None and draft_sta and sta_workflow_id and draft_sta != sta_workflow_id:
+                    raise ValueError("确认页 STA 与本次草稿不同，请在浏览器核对。")
+                path = save_confirmed_shipments(
+                    shipments, sta_workflow_id=sta_workflow_id, overwrite=qt_event is None,
+                )
+            except (OSError, ValueError) as error:
                 print(f"货件已确认，结果表保存失败：{error}。浏览器保持打开，可核对上方货件信息。")
+                if qt_event is not None:
+                    qt_event("confirmed_unlinked", fbas=fbas, message=str(error))
+                    return "keep_open"
             else:
                 print(f"已导出 {len(shipments)} 票确认货件：{path}")
                 record_result(path)
+                if qt_event is not None:
+                    if batch is not None and batch["result"] == str(path.resolve()):
+                        qt_event("result", path=batch["result"], batch_id=batch["id"], fbas=fbas,
+                                 sta=sta_workflow_id or "")
+                    else:
+                        qt_event("confirmed_unlinked", fbas=fbas, path=str(path.resolve()),
+                                 message="货件已确认并导出，结果表未关联到本次批次。")
 
             step = "download-amazon-box-labels"
             for shipment_id, _, _ in shipments:
@@ -3410,7 +3444,7 @@ def Work_Module(
                 else:
                     print(f"已下载箱子标签：{labels}")
 
-            if sta_workflow_id:
+            if sta_workflow_id and qt_event is None:
                 step = "wait-for-shipment-tracking-numbers"
                 try:
                     wait_for_tracking_numbers(driver, shipments, sta_workflow_id, on_saved=record_result)
@@ -3428,7 +3462,9 @@ def Work_Module(
         placement, shipments = wait_for_placement_review()
         if shipments:
             return export_confirmed(shipments)
-        record_sta_draft(driver, placement)
+        draft_path = record_sta_draft(driver, placement)
+        if qt_event is not None:
+            draft_sta = draft_path.stem.removeprefix("STA草稿_") if draft_path else read_sta_workflow_id(driver)
         warehouse_codes = placement["warehouse_codes"]
         remote_codes = [
             code for code in warehouse_codes if code in western_remote_warehouses
@@ -3448,6 +3484,9 @@ def Work_Module(
             shipments = read_confirmed_shipments(driver)
             if shipments:
                 return export_confirmed(shipments)
+            if qt_event is not None:
+                qt_event("await_confirmation", destination=placement["destination"],
+                         shipment_count=placement["shipment_count"], sta=draft_sta)
             decision = input(
                 "输入 C 等待浏览器确认发货并导出，Y 重新创建，N 结束并保留浏览器："
             ).strip().lower()
@@ -3471,7 +3510,7 @@ def Work_Module(
             if decision == "n":
                 print("程序结束；紫鸟店铺浏览器保持打开。")
                 return "keep_open"
-            if decision == "y":
+            if decision == "y" and qt_event is None:
                 click_restart_and_wait()
                 print("当前货件已重新开始，准备返回库存页重新创建。")
                 return "restart"
@@ -4387,7 +4426,15 @@ if __name__ == "__main__":
     parser.add_argument("--workbook", type=Path, default=SHIPMENT_WORKBOOK_FILE, help="输入 XLSX 路径")
     parser.add_argument("--mode", choices=SHIPMENT_MODES, help="air 为空运，sea 为海运")
     parser.add_argument("--validate-only", action="store_true", help="只校验并显示装箱数据")
+    parser.add_argument("--qt-events", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.qt_events and args.mode is None:
+        parser.error("Qt 启动 001 时必须指定运输方式")
+
+    def emit_qt_event(event, **details):
+        print("\n@@qt001 " + json.dumps({"event": event, **details}, ensure_ascii=False), flush=True)
+
+    qt_event = emit_qt_event if args.qt_events else None
     ide_run = no_arguments()
     try:
         source_sha = hashlib.sha256(args.workbook.read_bytes()).hexdigest()
@@ -4399,6 +4446,8 @@ if __name__ == "__main__":
             print("装箱数据校验通过。")
             raise SystemExit(0)
         batch = start_batch(args.workbook, mode_key, expected_sha256=source_sha)
+        if qt_event is not None:
+            qt_event("batch", batch_id=batch["id"], workbook=batch["workbook"])
     except (OSError, RuntimeError, ValueError) as error:
         raise SystemExit(str(error)) from error
 
@@ -4441,6 +4490,8 @@ if __name__ == "__main__":
             try:
                 stores = client.get_browser_list()
             except (requests.RequestException, RuntimeError) as error:
+                if qt_event is not None and isinstance(error, ZiNiaoAuthorizationRequired):
+                    raise
                 print(
                     f"[调试] 第 {browser_list_attempt} 次读取紫鸟店铺列表失败：{error}",
                     flush=True,
@@ -4498,7 +4549,7 @@ if __name__ == "__main__":
                     return open_result
                 except (requests.RequestException, RuntimeError) as error:
                     last_error = error
-                    if attempt >= attempts:
+                    if (qt_event is not None and isinstance(error, ZiNiaoAuthorizationRequired)) or attempt >= attempts:
                         raise
                     print(
                         f"[调试] 第 {attempt} 次打开紫鸟店铺失败，"
@@ -4535,6 +4586,7 @@ if __name__ == "__main__":
                 shipment_data=selected_shipment_data,
                 stop_before_submit=False,
                 batch=batch,
+                qt_event=qt_event,
             )
             if result == "keep_open":
                 lifecycle_debug("工作流返回 keep_open，将保留浏览器")
@@ -4569,13 +4621,27 @@ if __name__ == "__main__":
             print("已返回库存管理页，开始重新创建货件。")
     except WorkflowPaused as error:
         print(error)
+        if qt_event is not None:
+            keep_browser_open = bool(opened)
+            qt_event("await_exit", message="001 已暂停，请在浏览器核对本次流程并查看日志。")
+            input("按 Enter 结束自动化。")
+            raise SystemExit(1) from None
         if os.getenv("KEEP_BROWSER_OPEN") == "1":
             print("浏览器将保持打开，等待人工验证。")
             while True:
                 time.sleep(60)
         input("流程已暂停。检查浏览器和 debug_artifacts 后，按 Enter 关闭。")
-    except Exception:
+    except Exception as error:
+        if qt_event is not None and isinstance(error, ZiNiaoAuthorizationRequired):
+            qt_event("auth_required", message="紫鸟要求在 PC 客户端完成新网络登录验证。",
+                     client_path=client.config.client_path)
+            raise SystemExit(1) from None
         print(traceback.format_exc())
+        if qt_event is not None:
+            keep_browser_open = bool(opened)
+            qt_event("await_exit", message="001 处理失败，请查看日志和浏览器中的本次流程。")
+            input("按 Enter 结束自动化。")
+            raise SystemExit(1) from None
         input("发生未处理异常。检查浏览器和 debug_artifacts 后，按 Enter 关闭。")
     finally:
         if keep_browser_open:

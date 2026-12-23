@@ -1,0 +1,251 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>MainWindow</class>
+ <widget class="QMainWindow" name="MainWindow">
+  <property name="geometry"><rect><x>0</x><y>0</y><width>1220</width><height>780</height></rect></property>
+  <property name="minimumSize"><size><width>960</width><height>650</height></size></property>
+  <property name="windowTitle"><string>刷仓库 · 发货工作台</string></property>
+  <property name="styleSheet"><string notr="true">QMainWindow, #workArea { background: #f4f6f8; color: #1a2c3a; }
+QLabel, QPushButton, QLineEdit, QComboBox, QListWidget, QTableWidget { font-size: 14px; }
+QLabel { color: #1a2c3a; }
+#sidebar { background: #152630; }
+#brand, #sidebarNote { color: #e6f2f3; }
+#brand { font-size: 24px; font-weight: bold; }
+#sidebarNote { color: #aabec3; }
+#sidebar QPushButton { text-align: left; border: none; background: transparent; color: #d1e3e6; padding: 11px 14px; }
+#sidebar QPushButton:hover { background: #203942; }
+#sidebar QPushButton:checked { background: #25454c; color: #ffffff; font-weight: bold; }
+#pageTitle { font-size: 27px; font-weight: bold; }
+#stepTitle, #guideTitle, #settingsTitle { font-size: 22px; font-weight: bold; }
+#pageSubtitle, #stepDescription, #attachmentHint, #guideDescription, #settingsHelp { color: #526675; }
+#batchCard, #stepCard, #guidePage, #settingsPage { background: white; border: 1px solid #dce4e8; border-radius: 10px; }
+#batchName { font-weight: bold; font-size: 15px; }
+#batchStatus { color: #17665d; font-weight: bold; }
+#stageList { background: white; border: 1px solid #dce4e8; border-radius: 10px; padding: 6px; outline: 0; }
+#stageList::item { padding: 7px 10px; border-radius: 6px; color: #283d48; }
+#stageList::item:hover { background: #edf3f4; }
+#stageList::item:selected { background: #deefed; color: #174e46; }
+QPushButton { background: white; color: #233a47; border: 1px solid #ced9df; border-radius: 6px; padding: 7px 12px; }
+QPushButton:hover { background: #edf4f4; }
+QPushButton:disabled { background: #f1f4f5; color: #82939d; border-color: #dfe6e9; }
+#validateButton, #demoButton, #saveSettingsButton, #runAmazonButton, #customsRunAmazonButton { background: #146e62; color: white; border-color: #146e62; font-weight: bold; }
+#validateButton:hover, #demoButton:hover, #saveSettingsButton:hover, #runAmazonButton:hover, #customsRunAmazonButton:hover { background: #0f594e; }
+#validateButton:disabled, #runAmazonButton:disabled, #customsRunAmazonButton:disabled { background: #dce9e7; color: #627b76; border-color: #dce9e7; }
+QLineEdit, QComboBox, QPlainTextEdit, QTableWidget { background: #f8fafb; border: 1px solid #dce4e8; border-radius: 6px; color: #243945; selection-background-color: #cdebe6; selection-color: #173f38; }
+QLineEdit, QComboBox { padding: 6px 8px; }
+QComboBox::drop-down { border: none; width: 24px; }
+QComboBox::down-arrow { width: 0; height: 0; border: 5px solid transparent; border-top-color: #526675; margin-top: 6px; }
+QPlainTextEdit { padding: 5px; }
+QHeaderView::section { background: #eef3f5; color: #304753; border: none; padding: 6px; font-weight: bold; }
+#guideStep1, #guideStep2, #guideStep3 { font-size: 15px; font-weight: bold; }
+#logLabel { font-weight: bold; }</string></property>
+  <widget class="QWidget" name="centralwidget">
+   <layout class="QHBoxLayout" name="shellLayout">
+    <property name="spacing"><number>0</number></property>
+    <property name="leftMargin"><number>0</number></property>
+    <property name="topMargin"><number>0</number></property>
+    <property name="rightMargin"><number>0</number></property>
+    <property name="bottomMargin"><number>0</number></property>
+    <item>
+     <widget class="QFrame" name="sidebar">
+      <property name="minimumSize"><size><width>190</width><height>0</height></size></property>
+      <property name="maximumSize"><size><width>210</width><height>16777215</height></size></property>
+      <layout class="QVBoxLayout" name="sidebarLayout">
+       <property name="leftMargin"><number>16</number></property>
+       <property name="topMargin"><number>26</number></property>
+       <property name="rightMargin"><number>16</number></property>
+       <property name="bottomMargin"><number>20</number></property>
+       <property name="spacing"><number>9</number></property>
+       <item><widget class="QLabel" name="brand"><property name="text"><string>刷仓库</string></property></widget></item>
+       <item><spacer name="navGap"><property name="orientation"><enum>Qt::Orientation::Vertical</enum></property><property name="sizeType"><enum>QSizePolicy::Policy::Fixed</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>14</height></size></property></spacer></item>
+       <item><widget class="QPushButton" name="workbenchNav"><property name="text"><string>批次工作台</string></property><property name="checkable"><bool>true</bool></property><property name="checked"><bool>true</bool></property></widget></item>
+       <item><widget class="QPushButton" name="guideNav"><property name="text"><string>新手引导</string></property><property name="checkable"><bool>true</bool></property></widget></item>
+       <item><widget class="QPushButton" name="settingsNav"><property name="text"><string>工作环境</string></property><property name="checkable"><bool>true</bool></property></widget></item>
+       <item><spacer name="sidebarStretch"><property name="orientation"><enum>Qt::Orientation::Vertical</enum></property></spacer></item>
+       <item><widget class="QLabel" name="sidebarNote"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>本地校验与资料交接</string></property></widget></item>
+      </layout>
+     </widget>
+    </item>
+    <item>
+     <widget class="QWidget" name="workArea">
+      <layout class="QVBoxLayout" name="mainLayout">
+       <property name="leftMargin"><number>24</number></property>
+       <property name="topMargin"><number>22</number></property>
+       <property name="rightMargin"><number>24</number></property>
+       <property name="bottomMargin"><number>20</number></property>
+       <property name="spacing"><number>15</number></property>
+       <item>
+        <layout class="QHBoxLayout" name="pageHeader" stretch="1,0">
+         <item>
+          <layout class="QVBoxLayout" name="titleLayout">
+           <property name="spacing"><number>4</number></property>
+           <item><widget class="QLabel" name="pageTitle"><property name="text"><string>批次工作台</string></property></widget></item>
+           <item><widget class="QLabel" name="pageSubtitle"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>导入装箱表，按步骤准备货件与交接资料。</string></property></widget></item>
+          </layout>
+         </item>
+         <item><widget class="QPushButton" name="newBatchButton"><property name="text"><string>新建批次</string></property></widget></item>
+        </layout>
+       </item>
+       <item>
+        <widget class="QStackedWidget" name="pages">
+         <widget class="QWidget" name="workbenchPage">
+          <layout class="QVBoxLayout" name="workbenchLayout">
+           <property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property>
+           <property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
+           <property name="spacing"><number>13</number></property>
+           <item>
+            <widget class="QFrame" name="batchCard">
+             <layout class="QHBoxLayout" name="batchLayout">
+              <property name="leftMargin"><number>15</number></property><property name="rightMargin"><number>15</number></property>
+              <property name="topMargin"><number>11</number></property><property name="bottomMargin"><number>11</number></property>
+              <item><widget class="QLabel" name="batchName"><property name="text"><string>当前批次 · 尚未导入装箱表</string></property></widget></item>
+              <item><spacer name="batchStretch"><property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property></spacer></item>
+              <item><widget class="QLabel" name="batchStatus"><property name="text"><string>待导入</string></property></widget></item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="stepsLayout" stretch="0,1">
+             <property name="spacing"><number>13</number></property>
+             <item><widget class="QListWidget" name="stageList"><property name="minimumSize"><size><width>193</width><height>0</height></size></property><property name="maximumSize"><size><width>225</width><height>16777215</height></size></property><property name="spacing"><number>3</number></property><property name="accessibleName"><string>发货步骤</string></property></widget></item>
+             <item>
+              <widget class="QFrame" name="stepCard">
+               <layout class="QVBoxLayout" name="stepLayout">
+                <property name="leftMargin"><number>17</number></property><property name="rightMargin"><number>17</number></property>
+                <property name="topMargin"><number>15</number></property><property name="bottomMargin"><number>13</number></property>
+                <property name="spacing"><number>10</number></property>
+                <item><widget class="QLabel" name="stepTitle"><property name="text"><string>装箱表校验</string></property></widget></item>
+                <item><widget class="QLabel" name="stepDescription"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>选取扫码导出的装箱表和运输方式，核对 SKU、件数与箱数。</string></property></widget></item>
+                <item>
+                 <widget class="QStackedWidget" name="stepPages">
+                  <widget class="QWidget" name="scanPage">
+                   <layout class="QVBoxLayout" name="scanLayout">
+                    <property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property>
+                    <property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
+                    <property name="spacing"><number>10</number></property>
+                    <item>
+                     <layout class="QGridLayout" name="scanForm" columnstretch="0,1,0">
+                      <property name="horizontalSpacing"><number>10</number></property>
+                      <property name="verticalSpacing"><number>8</number></property>
+                      <item row="0" column="0"><widget class="QLabel" name="scanLabel"><property name="text"><string>扫码装箱表</string></property><property name="buddy"><cstring>scanPath</cstring></property></widget></item>
+                      <item row="0" column="1"><widget class="QLineEdit" name="scanPath"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>选择本批次的 .xlsx 文件</string></property></widget></item>
+                      <item row="0" column="2"><widget class="QPushButton" name="pickScanButton"><property name="text"><string>选择文件</string></property></widget></item>
+                      <item row="1" column="0"><widget class="QLabel" name="transportLabel"><property name="text"><string>运输方式</string></property><property name="buddy"><cstring>transportMode</cstring></property></widget></item>
+                      <item row="1" column="1"><widget class="QComboBox" name="transportMode"><property name="maximumSize"><size><width>138</width><height>16777215</height></size></property></widget></item>
+                     </layout>
+                    </item>
+                    <item>
+                     <layout class="QHBoxLayout" name="validationButtons">
+                      <item><widget class="QPushButton" name="validateButton"><property name="text"><string>校验装箱表</string></property></widget></item>
+                      <item><widget class="QPushButton" name="stopButton"><property name="text"><string>停止校验</string></property></widget></item>
+                      <item><spacer name="validationStretch"><property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property></spacer></item>
+                     </layout>
+                    </item>
+                    <item><widget class="QLabel" name="logLabel"><property name="text"><string>校验日志</string></property></widget></item>
+                    <item><widget class="QPlainTextEdit" name="validationLog"><property name="minimumSize"><size><width>0</width><height>118</height></size></property><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>运行后在这里查看装箱汇总和需要修正的行。</string></property></widget></item>
+                   </layout>
+                  </widget>
+                  <widget class="QWidget" name="attachmentsPage">
+                   <layout class="QVBoxLayout" name="attachmentsLayout">
+                    <property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property>
+                    <property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
+                    <property name="spacing"><number>10</number></property>
+                    <item><widget class="QTableWidget" name="artifactTable"><property name="selectionMode"><enum>QAbstractItemView::SelectionMode::SingleSelection</enum></property><property name="selectionBehavior"><enum>QAbstractItemView::SelectionBehavior::SelectRows</enum></property><property name="editTriggers"><set>QAbstractItemView::EditTrigger::NoEditTriggers</set></property><property name="showGrid"><bool>false</bool></property><column><property name="text"><string>步骤资料</string></property></column><column><property name="text"><string>已选文件</string></property></column></widget></item>
+                    <item>
+                     <layout class="QHBoxLayout" name="artifactButtons">
+                      <item><widget class="QPushButton" name="runAmazonButton"><property name="text"><string>启动 001 创建货件</string></property></widget></item>
+                      <item><widget class="QPushButton" name="selectArtifactButton"><property name="text"><string>登记文件</string></property></widget></item>
+                      <item><widget class="QPushButton" name="openArtifactButton"><property name="text"><string>打开文件</string></property></widget></item>
+                      <item><widget class="QPushButton" name="removeArtifactButton"><property name="text"><string>撤销登记</string></property></widget></item>
+                      <item><spacer name="artifactStretch"><property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property></spacer></item>
+                     </layout>
+                    </item>
+                    <item><widget class="QLabel" name="attachmentHint"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>选中一项资料后登记本批对应文件。</string></property></widget></item>
+                   </layout>
+                  </widget>
+                  <widget class="CustomsPage" name="customsPage"/>
+                 </widget>
+                </item>
+                <item>
+                 <layout class="QHBoxLayout" name="stepNavigation">
+                  <item><widget class="QPushButton" name="previousButton"><property name="text"><string>上一步</string></property></widget></item>
+                  <item><spacer name="stepNavigationStretch"><property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property></spacer></item>
+                  <item><widget class="QPushButton" name="nextButton"><property name="text"><string>下一步</string></property></widget></item>
+                 </layout>
+                </item>
+               </layout>
+              </widget>
+             </item>
+            </layout>
+           </item>
+          </layout>
+         </widget>
+         <widget class="QWidget" name="guidePage">
+          <layout class="QVBoxLayout" name="guideLayout">
+           <property name="leftMargin"><number>25</number></property><property name="rightMargin"><number>25</number></property>
+           <property name="topMargin"><number>24</number></property><property name="bottomMargin"><number>24</number></property>
+           <property name="spacing"><number>14</number></property>
+           <item><widget class="QLabel" name="guideTitle"><property name="text"><string>先用示例校验一票</string></property></widget></item>
+           <item><widget class="QLabel" name="guideDescription"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>演练会生成一份临时装箱表，使用现有脚本做本地校验。你会看到真实的校验结果。</string></property></widget></item>
+           <item><widget class="QLabel" name="guideStep1"><property name="text"><string>01  查看装箱表校验结果</string></property></widget></item>
+           <item><widget class="QLabel" name="guideDetail1"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>示例含 1 个 SKU、2 件、1 箱。校验日志会显示对应箱号与数量。</string></property></widget></item>
+           <item><widget class="QLabel" name="guideStep2"><property name="text"><string>02  逐票核对索引并预览</string></property></widget></item>
+           <item><widget class="QLabel" name="guideDetail2"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>从工作台启动 001 创建 Amazon 货件，或导入已有结果。在「报关草单与索引」逐票核对 FBA，选好派送方式和报关分组后预览申报项。</string></property></widget></item>
+           <item><widget class="QLabel" name="guideStep3"><property name="text"><string>03  用自己的装箱表建批</string></property></widget></item>
+           <item><widget class="QLabel" name="guideDetail3"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>确认 Python 和刷仓库目录，用真实装箱表逐票核对。确认预览后，工作台会生成报关草单、项号映射和 SKU 推送表。</string></property></widget></item>
+           <item>
+            <layout class="QHBoxLayout" name="guideActions">
+             <item><widget class="QPushButton" name="demoButton"><property name="text"><string>运行示例校验</string></property></widget></item>
+             <item><widget class="QPushButton" name="guideSettingsButton"><property name="text"><string>检查工作环境</string></property></widget></item>
+             <item><spacer name="guideActionStretch"><property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property></spacer></item>
+            </layout>
+           </item>
+           <item><spacer name="guideStretch"><property name="orientation"><enum>Qt::Orientation::Vertical</enum></property></spacer></item>
+          </layout>
+         </widget>
+         <widget class="QWidget" name="settingsPage">
+          <layout class="QVBoxLayout" name="settingsLayout">
+           <property name="leftMargin"><number>25</number></property><property name="rightMargin"><number>25</number></property>
+           <property name="topMargin"><number>24</number></property><property name="bottomMargin"><number>24</number></property>
+           <property name="spacing"><number>14</number></property>
+           <item><widget class="QLabel" name="settingsTitle"><property name="text"><string>连接现有 Python 项目</string></property></widget></item>
+           <item><widget class="QLabel" name="settingsHelp"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>本地校验需要能运行 001 的 Python 环境。依赖检查会验证 requests 和 openpyxl。</string></property></widget></item>
+           <item>
+            <layout class="QGridLayout" name="settingsForm" columnstretch="0,1,0">
+             <property name="horizontalSpacing"><number>10</number></property>
+             <property name="verticalSpacing"><number>12</number></property>
+             <item row="0" column="0"><widget class="QLabel" name="pythonLabel"><property name="text"><string>Python 程序</string></property><property name="buddy"><cstring>pythonPath</cstring></property></widget></item>
+             <item row="0" column="1"><widget class="QLineEdit" name="pythonPath"/></item>
+             <item row="0" column="2"><widget class="QPushButton" name="pickPythonButton"><property name="text"><string>浏览</string></property></widget></item>
+             <item row="1" column="0"><widget class="QLabel" name="rootLabel"><property name="text"><string>业务源码目录</string></property><property name="buddy"><cstring>projectPath</cstring></property></widget></item>
+             <item row="1" column="1"><widget class="QLineEdit" name="projectPath"/></item>
+             <item row="1" column="2"><widget class="QPushButton" name="pickProjectButton"><property name="text"><string>浏览</string></property></widget></item>
+            </layout>
+           </item>
+           <item><widget class="QPlainTextEdit" name="environmentLog"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>保存并检查后，这里显示 Python 版本与依赖结果。</string></property></widget></item>
+           <item>
+            <layout class="QHBoxLayout" name="settingsActions">
+             <item><widget class="QPushButton" name="saveSettingsButton"><property name="text"><string>保存并检查</string></property></widget></item>
+             <item><spacer name="settingsStretch"><property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property></spacer></item>
+            </layout>
+           </item>
+          </layout>
+         </widget>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+    </item>
+   </layout>
+  </widget>
+ </widget>
+ <customwidgets>
+  <customwidget>
+   <class>CustomsPage</class>
+   <extends>QWidget</extends>
+   <header>customspage.h</header>
+  </customwidget>
+ </customwidgets>
+ <resources/>
+ <connections/>
+</ui>
