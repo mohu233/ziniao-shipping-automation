@@ -1,4 +1,5 @@
 #include "customspage.h"
+#include "pythonruntime.h"
 
 #include <QComboBox>
 #include <QDesktopServices>
@@ -455,9 +456,7 @@ void CustomsPage::start(Action action)
     emit busyChanged();
 
     process_.setWorkingDirectory(root_);
-    process_.start(python_, {QStringLiteral("-B"), QStringLiteral("-u"), QStringLiteral("-X"),
-                             QStringLiteral("utf8"), worker, command, QStringLiteral("--request"),
-                             requestFile.fileName()});
+    process_.start(python_, pythonCommand({worker, command, QStringLiteral("--request"), requestFile.fileName()}));
 }
 
 void CustomsPage::finish(int exitCode, QProcess::ExitStatus exitStatus)

@@ -1,4 +1,5 @@
 #include "amazonshipmentdialog.h"
+#include "pythonruntime.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -151,9 +152,8 @@ void AmazonShipmentDialog::start()
     environment.insert(QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8"));
     process_.setProcessEnvironment(environment);
     process_.setWorkingDirectory(root_);
-    process_.start(python_, {QStringLiteral("-B"), QStringLiteral("-u"), QStringLiteral("-X"),
-                             QStringLiteral("utf8"), script, QStringLiteral("--workbook"), scan_,
-                             QStringLiteral("--mode"), mode_, QStringLiteral("--qt-events")});
+    process_.start(python_, pythonCommand({script, QStringLiteral("--workbook"), scan_, QStringLiteral("--mode"),
+                                          mode_, QStringLiteral("--qt-events")}));
     refreshActions();
 }
 

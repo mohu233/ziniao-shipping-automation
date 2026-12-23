@@ -15,7 +15,8 @@ SOURCES += \
 HEADERS += \
     mainwindow.h \
     customspage.h \
-    amazonshipmentdialog.h
+    amazonshipmentdialog.h \
+    pythonruntime.h
 
 FORMS += \
     mainwindow.ui

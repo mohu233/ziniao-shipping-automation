@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "amazonshipmentdialog.h"
+#include "pythonruntime.h"
 #include "ui_mainwindow.h"
 
 #include <QButtonGroup>
@@ -74,17 +75,28 @@ const QVector<Stage> stages = {
     }
 };
 
+bool isProjectDirectory(const QString &path)
+{
+    return !path.isEmpty() && QFileInfo(QDir(path).filePath(QStringLiteral("001刷仓库.py"))).isFile();
+}
+
 QString findProjectDirectory()
 {
+    const QString existingWorkspace = QStringLiteral("E:/文件/刷仓库");
+    const QString bundledEngine = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("engine"));
+    if (isProjectDirectory(bundledEngine)) {
+        return QDir::toNativeSeparators(isProjectDirectory(existingWorkspace) ? existingWorkspace : bundledEngine);
+    }
+
     const QStringList roots = {
         QDir::currentPath(),
         QCoreApplication::applicationDirPath(),
-        QStringLiteral("E:/文件/刷仓库")
+        existingWorkspace
     };
     for (const QString &root : roots) {
         QDir directory(root);
         do {
-            if (QFileInfo(directory.filePath(QStringLiteral("001刷仓库.py"))).isFile())
+            if (isProjectDirectory(directory.absolutePath()))
                 return QDir::toNativeSeparators(directory.absolutePath());
         } while (directory.cdUp());
     }
@@ -93,6 +105,10 @@ QString findProjectDirectory()
 
 QString defaultPython()
 {
+    const QString bundled = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("python/python.exe"));
+    if (QFileInfo(bundled).isFile())
+        return QDir::toNativeSeparators(bundled);
+
     for (const QString &name : {QStringLiteral("python"), QStringLiteral("python3")}) {
         const QString executable = QStandardPaths::findExecutable(name);
         if (!executable.isEmpty() && !executable.contains(QStringLiteral("WindowsApps"), Qt::CaseInsensitive))
@@ -118,8 +134,12 @@ MainWindow::MainWindow(QWidget *parent)
     ui->transportMode->addItem(tr("空运"), QStringLiteral("air"));
 
     QSettings settings;
-    ui->pythonPath->setText(settings.value(QStringLiteral("engine/python"), defaultPython()).toString());
-    ui->projectPath->setText(settings.value(QStringLiteral("engine/root"), findProjectDirectory()).toString());
+    const QString configuredPython = settings.value(QStringLiteral("engine/python")).toString();
+    const bool missingInterpreter = configuredPython.isEmpty()
+        || (QDir::isAbsolutePath(configuredPython) && !QFileInfo(configuredPython).isFile());
+    ui->pythonPath->setText(missingInterpreter ? defaultPython() : configuredPython);
+    const QString configuredRoot = settings.value(QStringLiteral("engine/root")).toString();
+    ui->projectPath->setText(isProjectDirectory(configuredRoot) ? configuredRoot : findProjectDirectory());
     const int rememberedMode = ui->transportMode->findData(settings.value(QStringLiteral("batch/mode"), QStringLiteral("sea")));
     if (rememberedMode >= 0)
         ui->transportMode->setCurrentIndex(rememberedMode);
@@ -652,9 +672,7 @@ void MainWindow::startProcess(Operation operation, const QStringList &arguments)
     environment.insert(QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8"));
     process_.setProcessEnvironment(environment);
     process_.setWorkingDirectory(projectDirectory());
-    QStringList flags = {QStringLiteral("-B"), QStringLiteral("-u"), QStringLiteral("-X"), QStringLiteral("utf8")};
-    flags.append(arguments);
-    process_.start(pythonProgram(), flags);
+    process_.start(pythonProgram(), pythonCommand(arguments));
     refreshActions();
 }
 
