@@ -1,4 +1,5 @@
 ziniao:
+  store_name: ''
   browser:
     version: v6
     client_path: 'D:\Program Files\ziniao\ziniao.exe'

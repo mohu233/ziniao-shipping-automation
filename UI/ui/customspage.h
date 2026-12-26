@@ -7,6 +7,7 @@
 #include <QTemporaryDir>
 #include <QWidget>
 
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -21,9 +22,11 @@ public:
     explicit CustomsPage(QWidget *parent = nullptr);
     ~CustomsPage() override;
     void setContext(const QString &python, const QString &root, const QString &scan,
-                    const QString &mode, const QString &amazon);
+                    const QString &mode, const QString &amazon, const QString &defaultIndex);
+    void invalidateIndex(const QString &index);
     void setAvailable(bool available);
     bool busy() const;
+    bool skipsCustoms() const;
     QString stageStatus() const;
 
 signals:
@@ -48,10 +51,12 @@ private:
     void showFiles(const QJsonObject &result);
     void showShipmentDetails();
     void showGroupDetails();
+    void showDraftPreview();
 
     QString python_;
     QString root_;
     QString mode_;
+    QString defaultIndex_;
     QString inspectionToken_;
     QString previewToken_;
     QString outputPath_;
@@ -67,6 +72,8 @@ private:
     QLineEdit *amazonPath_;
     QLineEdit *indexPath_;
     QLineEdit *outputParent_;
+    QCheckBox *skipCustoms_;
+    QPushButton *indexBookButton_;
     QWidget *paths_;
     QTabWidget *tabs_;
     QTableWidget *shipmentsTable_;
@@ -78,6 +85,7 @@ private:
     QPushButton *generateButton_;
     QPushButton *indexDetailsButton_;
     QPushButton *groupDetailsButton_;
+    QPushButton *draftPreviewButton_;
     QPushButton *openOutputButton_;
     QPushButton *logButton_;
 };

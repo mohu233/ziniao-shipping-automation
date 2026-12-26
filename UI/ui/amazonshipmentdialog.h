@@ -15,7 +15,7 @@ class AmazonShipmentDialog : public QDialog
 
 public:
     explicit AmazonShipmentDialog(const QString &python, const QString &root, const QString &scan,
-                                  const QString &mode, QWidget *parent = nullptr);
+                                  const QString &mode, const QString &store, QWidget *parent = nullptr);
     ~AmazonShipmentDialog() override;
     QString archivedScanPath() const;
 
@@ -45,6 +45,7 @@ private:
     const QString root_;
     const QString scan_;
     const QString mode_;
+    const QString store_;
     QProcess process_;
     QByteArray stdoutBuffer_;
     QString batchId_;

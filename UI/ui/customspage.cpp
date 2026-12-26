@@ -1,6 +1,8 @@
 #include "customspage.h"
+#include "productindexdialog.h"
 #include "pythonruntime.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialog>
@@ -19,6 +21,7 @@
 #include <QPushButton>
 #include <QProcessEnvironment>
 #include <QSaveFile>
+#include <QSignalBlocker>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QUrl>
@@ -132,7 +135,7 @@ CustomsPage::CustomsPage(QWidget *parent)
         auto *browse = new QPushButton(tr("选择…"));
         browse->setAccessibleName(caption);
         grid->addWidget(label, row, 0);
-        if (row == 1) {
+        if (row == 1 || row == 2) {
             grid->addWidget(edit, row, 1);
             grid->addWidget(browse, row, 2);
         } else {
@@ -165,6 +168,14 @@ CustomsPage::CustomsPage(QWidget *parent)
             clearInspection();
         }
     });
+    indexBookButton_ = new QPushButton(tr("查看 / 更新索引"));
+    indexBookButton_->setObjectName(QStringLiteral("openProductIndexButton"));
+    grid->addWidget(indexBookButton_, 2, 3);
+    connect(indexBookButton_, &QPushButton::clicked, this, [this] {
+        ProductIndexDialog dialog(python_, root_, pathOf(indexPath_), this);
+        connect(&dialog, &ProductIndexDialog::indexUpdated, this, &CustomsPage::clearInspection);
+        dialog.exec();
+    });
     outputParent_ = addPath(3, tr("输出位置"), QStringLiteral("customsOutputParent"), tr("请选择生成文件的位置"), [this] {
         const QString current = pathOf(outputParent_);
         const QString path = QFileDialog::getExistingDirectory(this, tr("选择输出位置"),
@@ -186,10 +197,13 @@ CustomsPage::CustomsPage(QWidget *parent)
     generateButton_ = new QPushButton(tr("确认并生成"));
     generateButton_->setObjectName(QStringLiteral("customsGenerateButton"));
     logButton_ = new QPushButton(tr("处理详情"));
+    skipCustoms_ = new QCheckBox(tr("本批无需报关"));
+    skipCustoms_->setObjectName(QStringLiteral("skipCustomsCheckBox"));
     actions->addWidget(inspectButton_);
     actions->addWidget(previewButton_);
     actions->addWidget(generateButton_);
     actions->addStretch(1);
+    actions->addWidget(skipCustoms_);
     actions->addWidget(logButton_);
     layout->addLayout(actions);
 
@@ -203,12 +217,17 @@ CustomsPage::CustomsPage(QWidget *parent)
     tabs_ = new QTabWidget;
     tabs_->setObjectName(QStringLiteral("customsTabs"));
     layout->addWidget(tabs_, 1);
-    const auto addTab = [this](const QString &title, QTableWidget *table, QPushButton *button) {
+    const auto addTab = [this](const QString &title, QTableWidget *table, QPushButton *button, QPushButton *extra = nullptr) {
         auto *page = new QWidget;
         auto *tabLayout = new QVBoxLayout(page);
         tabLayout->setContentsMargins(8, 8, 8, 8);
         tabLayout->addWidget(table, 1);
-        tabLayout->addWidget(button, 0, Qt::AlignLeft);
+        auto *footer = new QHBoxLayout;
+        footer->addWidget(button);
+        if (extra)
+            footer->addWidget(extra);
+        footer->addStretch(1);
+        tabLayout->addLayout(footer);
         tabs_->addTab(page, title);
     };
     shipmentsTable_ = makeTable({tr("FBA 货件"), tr("目的仓"), tr("箱 / 件"), tr("索引核对"),
@@ -220,7 +239,9 @@ CustomsPage::CustomsPage(QWidget *parent)
     groupsTable_ = makeTable({tr("分组"), tr("FBA 货件"), tr("箱 / 件"), tr("申报项数")}, 1);
     groupsTable_->setObjectName(QStringLiteral("customsGroups"));
     groupDetailsButton_ = new QPushButton(tr("查看本组申报项"));
-    addTab(tr("分组预览"), groupsTable_, groupDetailsButton_);
+    draftPreviewButton_ = new QPushButton(tr("预览本组草单"));
+    draftPreviewButton_->setObjectName(QStringLiteral("customsDraftPreviewButton"));
+    addTab(tr("分组预览"), groupsTable_, groupDetailsButton_, draftPreviewButton_);
 
     filesTable_ = makeTable({tr("文件类型"), tr("分组"), tr("文件")}, 2);
     filesTable_->setObjectName(QStringLiteral("customsFiles"));
@@ -241,6 +262,13 @@ CustomsPage::CustomsPage(QWidget *parent)
     });
     connect(indexDetailsButton_, &QPushButton::clicked, this, &CustomsPage::showShipmentDetails);
     connect(groupDetailsButton_, &QPushButton::clicked, this, &CustomsPage::showGroupDetails);
+    connect(draftPreviewButton_, &QPushButton::clicked, this, &CustomsPage::showDraftPreview);
+    connect(skipCustoms_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (checked)
+            setStatus(tr("本批已跳过报关。可继续登记领星装箱资料和物流文件。"));
+        else
+            clearInspection();
+    });
     connect(shipmentsTable_, &QTableWidget::itemSelectionChanged, this, &CustomsPage::refreshControls);
     connect(groupsTable_, &QTableWidget::itemSelectionChanged, this, &CustomsPage::refreshControls);
     connect(shipmentsTable_, &QTableWidget::cellDoubleClicked, this, [this](int, int column) {
@@ -287,27 +315,39 @@ CustomsPage::~CustomsPage()
 }
 
 void CustomsPage::setContext(const QString &python, const QString &root, const QString &scan,
-                             const QString &mode, const QString &amazon)
+                             const QString &mode, const QString &amazon, const QString &defaultIndex)
 {
     if (busy())
         return;
 
     const bool rootChanged = root_ != root;
-    const bool inputChanged = rootChanged || mode_ != mode || pathOf(scanPath_) != scan
-        || pathOf(amazonPath_) != amazon || python_ != python;
+    const bool defaultIndexChanged = defaultIndex_ != defaultIndex;
+    const bool batchChanged = rootChanged || mode_ != mode || pathOf(scanPath_) != scan || pathOf(amazonPath_) != amazon;
+    const bool inputChanged = batchChanged || python_ != python || defaultIndexChanged;
+    if (batchChanged) {
+        const QSignalBlocker blocker(skipCustoms_);
+        skipCustoms_->setChecked(false);
+    }
     python_ = python;
     root_ = root;
     mode_ = mode;
+    defaultIndex_ = defaultIndex;
     displayPath(scanPath_, scan);
     displayPath(amazonPath_, amazon);
-    if (rootChanged) {
-        displayPath(indexPath_, root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("索引表.xlsx")));
+    if (rootChanged || defaultIndexChanged)
+        displayPath(indexPath_, defaultIndex_);
+    if (rootChanged)
         displayPath(outputParent_, root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("发货/报关输出")));
-    }
     if (inputChanged)
         clearInspection();
     else
         refreshControls();
+}
+
+void CustomsPage::invalidateIndex(const QString &index)
+{
+    if (!index.isEmpty() && QFileInfo(pathOf(indexPath_)) == QFileInfo(index))
+        clearInspection();
 }
 
 void CustomsPage::setAvailable(bool available)
@@ -321,8 +361,15 @@ bool CustomsPage::busy() const
     return action_ != Action::Idle;
 }
 
+bool CustomsPage::skipsCustoms() const
+{
+    return skipCustoms_->isChecked();
+}
+
 QString CustomsPage::stageStatus() const
 {
+    if (skipsCustoms())
+        return tr("本批已跳过报关");
     switch (action_) {
     case Action::Inspect: return tr("核对中");
     case Action::Preview: return tr("预览生成中");
@@ -341,16 +388,22 @@ QString CustomsPage::stageStatus() const
 void CustomsPage::refreshControls()
 {
     const bool ready = available_ && !busy();
+    const bool customsReady = ready && !skipsCustoms();
     const bool pathsSelected = !pathOf(scanPath_).isEmpty() && !pathOf(amazonPath_).isEmpty()
         && !pathOf(indexPath_).isEmpty();
     paths_->setEnabled(ready);
-    shipmentsTable_->setEnabled(!busy());
-    inspectButton_->setEnabled(ready && pathsSelected);
-    previewButton_->setEnabled(ready && canPreview_ && !shipments_.isEmpty()
+    indexBookButton_->setEnabled(ready && !pathOf(indexPath_).isEmpty() && !python_.isEmpty() && !root_.isEmpty());
+    skipCustoms_->setEnabled(ready && !pathOf(amazonPath_).isEmpty() && outputPath_.isEmpty());
+    shipmentsTable_->setEnabled(!busy() && !skipsCustoms());
+    inspectButton_->setEnabled(customsReady && pathsSelected);
+    previewButton_->setEnabled(customsReady && canPreview_ && !shipments_.isEmpty()
                                && delivery().size() == shipments_.size());
-    generateButton_->setEnabled(ready && !previewToken_.isEmpty() && outputPath_.isEmpty());
+    generateButton_->setEnabled(customsReady && !previewToken_.isEmpty() && outputPath_.isEmpty());
     indexDetailsButton_->setEnabled(!busy() && shipmentsTable_->currentRow() >= 0);
-    groupDetailsButton_->setEnabled(!busy() && groupsTable_->currentRow() >= 0);
+    const int selectedGroup = groupsTable_->currentRow();
+    groupDetailsButton_->setEnabled(!busy() && selectedGroup >= 0);
+    draftPreviewButton_->setEnabled(!busy() && selectedGroup >= 0 && selectedGroup < groups_.size()
+        && !groups_.at(selectedGroup).toObject().value(QStringLiteral("draft_sheets")).toArray().isEmpty());
     openOutputButton_->setEnabled(!busy() && !outputPath_.isEmpty());
     logButton_->setEnabled(!busy() && !log_.isEmpty());
     tabs_->setTabEnabled(1, !groups_.isEmpty());
@@ -365,7 +418,8 @@ void CustomsPage::clearInspection()
     shipmentsTable_->setRowCount(0);
     clearPreview();
     tabs_->setCurrentIndex(0);
-    setStatus(tr("可启动 001 创建货件，或选择已有结果后逐票核对。有多票 FBA 时，请将 004 装箱资料或 FBA 箱标 PDF 放在结果表旁。"));
+    setStatus(skipsCustoms() ? tr("本批已跳过报关。可继续登记领星装箱资料和物流文件。")
+                            : tr("可启动 001 创建货件，或选择已有结果后逐票核对。有多票 FBA 时，请将 004 装箱资料或 FBA 箱标 PDF 放在结果表旁。"));
 }
 
 void CustomsPage::clearPreview()
@@ -398,7 +452,7 @@ QJsonObject CustomsPage::delivery() const
 
 void CustomsPage::start(Action action)
 {
-    if (!available_ || busy())
+    if (!available_ || busy() || skipsCustoms())
         return;
 
     if (python_.isEmpty() || !QFileInfo(root_).isDir()) {
@@ -648,4 +702,83 @@ void CustomsPage::showGroupDetails()
     }
     showDetails(this, tr("%1 · 申报项").arg(value(group, QStringLiteral("name"))),
                 tr("FBA 货件：%1").arg(joined(group.value(QStringLiteral("fbas")), QStringLiteral(", "))), table);
+}
+
+
+void CustomsPage::showDraftPreview()
+{
+    const int selectedGroup = groupsTable_->currentRow();
+    if (selectedGroup < 0 || selectedGroup >= groups_.size())
+        return;
+    const QJsonObject group = groups_.at(selectedGroup).toObject();
+    const QJsonArray sheets = group.value(QStringLiteral("draft_sheets")).toArray();
+    if (sheets.isEmpty())
+        return;
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("%1 · 草单预览").arg(value(group, QStringLiteral("name"))));
+    dialog.resize(1080, 620);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *summary = new QLabel(tr("FBA 货件 %1 · %2 箱 / %3 件")
+        .arg(joined(group.value(QStringLiteral("fbas")), QStringLiteral("、")),
+             value(group, QStringLiteral("boxes")), value(group, QStringLiteral("units"))));
+    summary->setTextFormat(Qt::PlainText);
+    summary->setWordWrap(true);
+    layout->addWidget(summary);
+    auto *worksheets = new QTabWidget;
+    worksheets->setObjectName(QStringLiteral("customsDraftSheets"));
+    layout->addWidget(worksheets, 1);
+
+    for (const QJsonValue &sheetValue : sheets) {
+        const QJsonObject sheet = sheetValue.toObject();
+        const QJsonArray rows = sheet.value(QStringLiteral("rows")).toArray();
+        auto *page = new QWidget;
+        auto *pageLayout = new QVBoxLayout(page);
+        auto *table = new QTableWidget(rows.size(), rows.isEmpty() ? 0 : rows.at(0).toArray().size());
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->verticalHeader()->setDefaultSectionSize(27);
+        table->horizontalHeader()->setDefaultSectionSize(80);
+        table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        for (int column = 0; column < table->columnCount(); ++column) {
+            QString columnName;
+            for (int position = column + 1; position > 0; position = (position - 1) / 26)
+                columnName.prepend(QChar('A' + (position - 1) % 26));
+            table->setHorizontalHeaderItem(column, new QTableWidgetItem(columnName));
+        }
+        for (int row = 0; row < rows.size(); ++row) {
+            const QJsonArray cells = rows.at(row).toArray();
+            const int count = qMin<qsizetype>(table->columnCount(), cells.size());
+            for (int column = 0; column < count; ++column) {
+                const QString text = cells.at(column).toString();
+                if (text.isEmpty())
+                    continue;
+                auto *item = new QTableWidgetItem(text);
+                item->setToolTip(text);
+                table->setItem(row, column, item);
+            }
+        }
+        for (const QJsonValue &mergeValue : sheet.value(QStringLiteral("merges")).toArray()) {
+            const QJsonArray bounds = mergeValue.toArray();
+            if (bounds.size() != 4)
+                continue;
+            const int firstRow = bounds.at(0).toInt();
+            const int lastRow = bounds.at(1).toInt();
+            const int firstColumn = bounds.at(2).toInt();
+            const int lastColumn = bounds.at(3).toInt();
+            if (firstRow >= 0 && firstColumn >= 0 && lastRow > firstRow && lastColumn > firstColumn
+                && lastRow <= table->rowCount() && lastColumn <= table->columnCount()
+                && (lastRow - firstRow > 1 || lastColumn - firstColumn > 1)) {
+                table->setSpan(firstRow, firstColumn, lastRow - firstRow, lastColumn - firstColumn);
+            }
+        }
+        if (sheet.value(QStringLiteral("truncated")).toBool())
+            pageLayout->addWidget(new QLabel(tr("当前仅显示表格的一部分。生成的 Excel 保留全部内容。")));
+        pageLayout->addWidget(table, 1);
+        worksheets->addTab(page, value(sheet, QStringLiteral("name")));
+    }
+
+    auto *close = new QDialogButtonBox(QDialogButtonBox::Close);
+    connect(close, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(close);
+    dialog.exec();
 }

@@ -75,9 +75,6 @@ def include_package_file(path):
         return False
     if len(parts) > 1 and parts[1] in {"tests", "test"}:
         return False
-    if parts[:2] == ("playwright", "driver"):
-        # Only the Python API is imported by the local 002/003 handoff.
-        return False
     if path.name in {"selenium-manager", "selenium-manager.exe"}:
         # 001 attaches with the installed ZiNiao client's WebDriver.
         return False
@@ -117,8 +114,12 @@ def assemble(archive, destination):
                 "-X",
                 "utf8",
                 "-c",
-                "import requests, selenium.webdriver, yaml, openpyxl, xlrd, xlwt, "
-                "xlutils.filter, pypdf, playwright.sync_api",
+                "import os, requests, selenium.webdriver, yaml, openpyxl, xlrd, xlwt, "
+                "xlutils.filter, pypdf\n"
+                "from playwright.sync_api import sync_playwright\n"
+                "os.environ.pop('PLAYWRIGHT_NODEJS_PATH', None)\n"
+                "with sync_playwright() as playwright:\n"
+                "    assert playwright.chromium.name == 'chromium'\n",
             ],
             cwd=runtime,
             check=True,

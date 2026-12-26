@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, time
 import hashlib
 import json
 from pathlib import Path
@@ -229,6 +229,72 @@ def write_bundle(
     return summaries, files
 
 
+def draft_workbook_preview(path):
+    """Read the visible cell values and merges from the generated XLS."""
+    import xlrd
+
+    def cell_text(kind, value):
+        if kind == xlrd.XL_CELL_NUMBER:
+            return format(value, ".15g")
+        if kind == xlrd.XL_CELL_DATE:
+            try:
+                date = xlrd.xldate_as_datetime(value, workbook.datemode)
+            except OverflowError:
+                return format(value, ".15g")
+            if 0 <= value < 1:
+                return date.time().isoformat(timespec="seconds")
+            if date.time() == time.min:
+                return date.date().isoformat()
+            return date.isoformat(sep=" ", timespec="seconds")
+        if kind == xlrd.XL_CELL_BOOLEAN:
+            return "TRUE" if value else "FALSE"
+        if kind == xlrd.XL_CELL_ERROR:
+            return xlrd.error_text_from_code.get(value, "#ERROR!")
+        return value if kind == xlrd.XL_CELL_TEXT and value.strip() else ""
+
+    workbook = xlrd.open_workbook(str(path), formatting_info=True, on_demand=True, ragged_rows=True)
+    try:
+        sheets = []
+        # Only the four sheets produced by 002 are included. Keep the Qt
+        # preview bounded without affecting the generated files.
+        for sheet in (workbook.sheet_by_index(i) for i in range(min(workbook.nsheets, 4))):
+            row_limit, col_limit = min(sheet.nrows, 512), min(sheet.ncols, 96)
+            rows = []
+            last_row = last_col = 0
+            for row in range(row_limit):
+                cells = [
+                    cell_text(kind, value)
+                    for kind, value in zip(
+                        sheet.row_types(row, end_colx=col_limit),
+                        sheet.row_values(row, end_colx=col_limit),
+                    )
+                ]
+                while cells and not cells[-1]:
+                    cells.pop()
+                rows.append(cells)
+                if cells:
+                    last_row, last_col = row + 1, max(last_col, len(cells))
+
+            merges = []
+            for top, bottom, left, right in sheet.merged_cells:
+                if top >= row_limit or left >= len(rows[top]) or not rows[top][left]:
+                    continue
+                bottom, right = min(bottom, row_limit), min(right, col_limit)
+                if bottom - top > 1 or right - left > 1:
+                    merges.append([top, bottom, left, right])
+                    last_row, last_col = max(last_row, bottom), max(last_col, right)
+            sheets.append({
+                "name": sheet.name,
+                "rows": [row + [""] * (last_col - len(row)) for row in rows[:last_row]],
+                "merges": merges,
+                "truncated": row_limit < sheet.nrows or col_limit < sheet.ncols,
+            })
+            workbook.unload_sheet(sheet.name)
+        return sheets
+    finally:
+        workbook.release_resources()
+
+
 def run(command, request, work):
     if not isinstance(request, dict):
         raise ValueError("报关请求必须是 JSON 对象。")
@@ -332,7 +398,10 @@ def run(command, request, work):
     )
     if command == "preview":
         preview_dir = work / "preview"
-        summaries, _ = write_bundle(preview_dir, preview_dir, *bundle_args)
+        summaries, files = write_bundle(preview_dir, preview_dir, *bundle_args)
+        drafts = {file["group"]: Path(file["path"]) for file in files if file["kind"] == "customs_draft"}
+        for summary in summaries:
+            summary["draft_sheets"] = draft_workbook_preview(drafts[summary["name"]])
         snapshots.verify_current()
         return {**response, "groups": summaries, "preview_token": token}
 

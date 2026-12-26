@@ -52,19 +52,29 @@ class ZiNiaoConfig:
     webdriver_path: str
     socket_port: int = 16851
     version: Version = "v6"
+    store_name: str = ""
 
     @classmethod
     def from_mapping(cls, config: dict[str, Any]) -> "ZiNiaoConfig":
         browser = config.get("browser", {})
         user = config.get("user_info", {})
+        if not isinstance(browser, dict) or not isinstance(user, dict):
+            raise ValueError("紫鸟 browser 和 user_info 必须是按名称分组的配置。")
+        raw_port = browser.get("socket_port")
+        if raw_port is None or raw_port == "":
+            raw_port = 16851
+        port = str(raw_port)
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+            raise ValueError("紫鸟服务端口须为 1 至 65535 的整数。")
         return cls(
-            company=str(user.get("company", "")),
-            username=str(user.get("username", "")),
-            password=str(user.get("password", "")),
-            client_path=str(browser.get("client_path", "")),
-            webdriver_path=str(browser.get("webdriver_path", "")),
-            socket_port=int(browser.get("socket_port", 16851)),
-            version=browser.get("version", "v6"),
+            company=str(user.get("company") or ""),
+            username=str(user.get("username") or ""),
+            password=str(user.get("password") or ""),
+            client_path=str(browser.get("client_path") or ""),
+            webdriver_path=str(browser.get("webdriver_path") or ""),
+            socket_port=int(port),
+            version=browser.get("version") or "v6",
+            store_name=str(config.get("store_name") or "").strip(),
         )
 
 
@@ -100,13 +110,13 @@ class ZiNiaoClient:
         )
         response.raise_for_status()
         result = response.json()
-        if str(result.get("statusCode")) != "0":
-            lifecycle_debug(
-                f"本地接口业务失败：动作={action}，statusCode="
-                f"{result.get('statusCode')!r}"
-            )
-            failure = f"ZiNiao {action} failed: {json.dumps(result, ensure_ascii=False)}"
-            if str(result.get("statusCode")) == "-10003":
+        status = str(result.get("statusCode"))
+        if not re.fullmatch(r"-?[0-9]{1,10}", status):
+            status = "未知"
+        if status != "0":
+            lifecycle_debug(f"本地接口业务失败：动作={action}，statusCode={status}")
+            failure = f"紫鸟接口 {action} 失败，状态码 {status}。"
+            if status == "-10003":
                 raise ZiNiaoAuthorizationRequired(failure)
             raise RuntimeError(failure)
         lifecycle_debug(
@@ -432,18 +442,39 @@ class ZiNiaoClient:
 def load_config(path: str | os.PathLike[str] = "config.yaml") -> ZiNiaoConfig:
     import yaml
 
-    with Path(path).open("r", encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
+    try:
+        with Path(path).open("r", encoding="utf-8-sig") as handle:
+            raw = yaml.safe_load(handle)
+    except FileNotFoundError:
+        raise ValueError("缺少 config.yaml，请在工作环境填写紫鸟配置。") from None
+    except (UnicodeError, yaml.YAMLError):
+        raise ValueError("config.yaml 格式有误，请检查 UTF-8 编码和 YAML 缩进。") from None
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict) or not isinstance(raw.get("ziniao", raw), dict):
+        raise ValueError("config.yaml 的紫鸟设置必须是按名称分组的配置。")
     return ZiNiaoConfig.from_mapping(raw.get("ziniao", raw))
 
 
 SHIPMENT_WORKBOOK_FILE = Path(__file__).with_name("发货") / "发货.xlsx"
 SHIPMENT_RESULTS_DIR = SHIPMENT_WORKBOOK_FILE.parent / "货件结果"
-ZINIAO_STORE_NAME = os.getenv("ZINIAO_STORE_NAME") or "CH亚马逊-杭杭"
+DEFAULT_ZINIAO_STORE_NAME = "CH亚马逊-杭杭"
+ZINIAO_STORE_NAME = os.getenv("ZINIAO_STORE_NAME", "").strip() or DEFAULT_ZINIAO_STORE_NAME
 AMAZON_STORE_DOWNLOAD_DIR = (
     Path(os.getenv("APPDATA") or Path.home() / "AppData" / "Roaming")
     / "ziniaobrowserdatas" / "ziniao browser" / ZINIAO_STORE_NAME
 )
+
+
+def amazon_download_directory(store_name=None):
+    override = os.getenv("ZINIAO_STORE_DOWNLOAD_DIR")
+    if override:
+        return Path(override)
+    if store_name and store_name != ZINIAO_STORE_NAME:
+        return AMAZON_STORE_DOWNLOAD_DIR.with_name(store_name)
+    return AMAZON_STORE_DOWNLOAD_DIR
+
+
 SHIPMENT_MODES = {
     "air": {
         "label": "空运",
@@ -1133,7 +1164,7 @@ def wait_for_tracking_numbers(driver, shipments, sta_workflow_id, refresh_second
         driver.refresh()
 
 
-def download_amazon_box_labels(driver, shipment_id, output_dir=SHIPMENT_RESULTS_DIR):
+def download_amazon_box_labels(driver, shipment_id, output_dir=SHIPMENT_RESULTS_DIR, *, store_name=None):
     from selenium.webdriver.support.ui import WebDriverWait
 
     if not re.fullmatch(r"FBA[A-Z0-9]+", shipment_id):
@@ -1143,7 +1174,7 @@ def download_amazon_box_labels(driver, shipment_id, output_dir=SHIPMENT_RESULTS_
     if destination.is_file() and destination.read_bytes().startswith(b"%PDF-"):
         return destination
 
-    downloads = Path(os.getenv("ZINIAO_STORE_DOWNLOAD_DIR", str(AMAZON_STORE_DOWNLOAD_DIR)))
+    downloads = amazon_download_directory(store_name)
     if not downloads.is_dir():
         raise FileNotFoundError(f"紫鸟下载目录不存在：{downloads}")
     expected_name = re.compile(rf"{re.escape(shipment_id)}(?:-\d{{13}})?(?: \(\d+\))?\.pdf", re.I)
@@ -1587,7 +1618,8 @@ def _checked_restock_bridge(url: str, skus: list[str]) -> str:
 
 
 def Work_Module(
-    driver, shipment_data=None, stop_before_submit=False, *, resume_sta_id=None, batch=None, qt_event=None
+    driver, shipment_data=None, stop_before_submit=False, *, resume_sta_id=None, batch=None,
+    qt_event=None, store_name=None
 ):
     """Prepare a shipment, inspect the minimum-split FC, and ask what to do."""
     from datetime import datetime
@@ -3438,7 +3470,7 @@ def Work_Module(
             step = "download-amazon-box-labels"
             for shipment_id, _, _ in shipments:
                 try:
-                    labels = download_amazon_box_labels(driver, shipment_id)
+                    labels = download_amazon_box_labels(driver, shipment_id, store_name=store_name)
                 except Exception as error:
                     print(f"{shipment_id} 的箱标下载未完成：{error}")
                 else:
@@ -4036,18 +4068,7 @@ def Work_Module(
             )
             wait_css("[data-testid='pack-group-cli-file-upload']")
 
-            appdata_dir = Path(
-                os.getenv(
-                    "APPDATA",
-                    str(Path.home() / "AppData" / "Roaming"),
-                )
-            )
-            download_dir = Path(
-                os.getenv(
-                    "ZINIAO_STORE_DOWNLOAD_DIR",
-                    str(AMAZON_STORE_DOWNLOAD_DIR),
-                )
-            )
+            download_dir = amazon_download_directory(store_name)
             if not download_dir.is_dir():
                 pause(f"紫鸟店铺下载目录不存在：{download_dir}")
             before_files = {}
@@ -4427,6 +4448,7 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=SHIPMENT_MODES, help="air 为空运，sea 为海运")
     parser.add_argument("--validate-only", action="store_true", help="只校验并显示装箱数据")
     parser.add_argument("--qt-events", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--expected-store", help="启动前核对已经确认的紫鸟店铺名称")
     args = parser.parse_args()
     if args.qt_events and args.mode is None:
         parser.error("Qt 启动 001 时必须指定运输方式")
@@ -4445,13 +4467,26 @@ if __name__ == "__main__":
         if args.validate_only or preview:
             print("装箱数据校验通过。")
             raise SystemExit(0)
+        client_config = load_config(Path(__file__).with_name("config.yaml"))
+        if any(not value.strip() or value.strip().startswith("YOUR_") for value in (
+            client_config.company, client_config.username, client_config.password,
+        )):
+            raise ValueError("请先在工作环境填写紫鸟企业、账号和密码。")
+        if client_config.version not in {"v5", "v6"} or not 1 <= client_config.socket_port <= 65535:
+            raise ValueError("请在工作环境核对紫鸟客户端版本和服务端口。")
+        if not client_config.client_path or not Path(client_config.client_path).is_file():
+            raise ValueError("请在工作环境选择有效的紫鸟客户端路径。")
+        target_store_name = (
+            os.getenv("ZINIAO_STORE_NAME", "").strip() or client_config.store_name or DEFAULT_ZINIAO_STORE_NAME
+        )
+        if args.expected_store is not None and args.expected_store != target_store_name:
+            raise ValueError("紫鸟目标店铺设置已经变化，请重新核对店铺后启动 001。")
         batch = start_batch(args.workbook, mode_key, expected_sha256=source_sha)
         if qt_event is not None:
             qt_event("batch", batch_id=batch["id"], workbook=batch["workbook"])
     except (OSError, RuntimeError, ValueError) as error:
         raise SystemExit(str(error)) from error
 
-    config_path = Path(__file__).with_name("config.yaml")
     client = None
     opened = None
     driver = None
@@ -4465,9 +4500,7 @@ if __name__ == "__main__":
             f"{len(selected_shipment_data)}，"
             f"SKU列表={[item['SKU'] for item in selected_shipment_data]}"
         )
-        client = ZiNiaoClient(load_config(config_path))
-        if "YOUR_" in client.config.company or "YOUR_" in client.config.username:
-            raise SystemExit("请先在 config.yaml 中填写紫鸟 company、username、password。")
+        client = ZiNiaoClient(client_config)
         client.kill_process()
         client.start()
         client_started = True
@@ -4481,7 +4514,6 @@ if __name__ == "__main__":
                 "ZINIAO_BROWSER_LIST_TIMEOUT and AMAZON_RPA_POLL_INTERVAL "
                 "must be positive"
             )
-        target_store_name = ZINIAO_STORE_NAME
         stores = []
         browser_list_deadline = time.monotonic() + browser_list_timeout
         browser_list_attempt = 0
@@ -4587,6 +4619,7 @@ if __name__ == "__main__":
                 stop_before_submit=False,
                 batch=batch,
                 qt_event=qt_event,
+                store_name=target_store_name,
             )
             if result == "keep_open":
                 lifecycle_debug("工作流返回 keep_open，将保留浏览器")

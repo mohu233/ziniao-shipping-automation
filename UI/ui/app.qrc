@@ -1,5 +1,8 @@
 <RCC>
     <qresource prefix="/app">
         <file alias="shipping-workbench.png">assets/shipping-workbench.png</file>
+        <file>workbench_config.py</file>
+        <file>lingxing_index.py</file>
+        <file>lingxing_web_inventory.py</file>
     </qresource>
 </RCC>

@@ -209,7 +209,7 @@ QHeaderView::section { background: #eef3f5; color: #304753; border: none; paddin
            <property name="topMargin"><number>24</number></property><property name="bottomMargin"><number>24</number></property>
            <property name="spacing"><number>14</number></property>
            <item><widget class="QLabel" name="settingsTitle"><property name="text"><string>连接现有 Python 项目</string></property></widget></item>
-           <item><widget class="QLabel" name="settingsHelp"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>本地校验需要能运行 001 的 Python 环境。依赖检查会验证 requests 和 openpyxl。</string></property></widget></item>
+           <item><widget class="QLabel" name="settingsHelp"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>选择业务目录和 Python 程序。使用「账号与店铺」填写紫鸟、领星和跨境通配置，首次保存会创建配置文件。</string></property></widget></item>
            <item>
             <layout class="QGridLayout" name="settingsForm" columnstretch="0,1,0">
              <property name="horizontalSpacing"><number>10</number></property>
@@ -220,12 +220,17 @@ QHeaderView::section { background: #eef3f5; color: #304753; border: none; paddin
              <item row="1" column="0"><widget class="QLabel" name="rootLabel"><property name="text"><string>业务源码目录</string></property><property name="buddy"><cstring>projectPath</cstring></property></widget></item>
              <item row="1" column="1"><widget class="QLineEdit" name="projectPath"/></item>
              <item row="1" column="2"><widget class="QPushButton" name="pickProjectButton"><property name="text"><string>浏览</string></property></widget></item>
+             <item row="2" column="0"><widget class="QLabel" name="productIndexLabel"><property name="text"><string>产品索引表</string></property><property name="buddy"><cstring>productIndexPath</cstring></property></widget></item>
+             <item row="2" column="1"><widget class="QLineEdit" name="productIndexPath"><property name="toolTip"><string>选择默认的 Excel 索引表。留空时使用业务源码目录下的索引表.xlsx。</string></property><property name="clearButtonEnabled"><bool>true</bool></property></widget></item>
+             <item row="2" column="2"><widget class="QPushButton" name="pickProductIndexButton"><property name="text"><string>浏览</string></property></widget></item>
             </layout>
            </item>
            <item><widget class="QPlainTextEdit" name="environmentLog"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>保存并检查后，这里显示 Python 版本与依赖结果。</string></property></widget></item>
            <item>
             <layout class="QHBoxLayout" name="settingsActions">
              <item><widget class="QPushButton" name="saveSettingsButton"><property name="text"><string>保存并检查</string></property></widget></item>
+             <item><widget class="QPushButton" name="configureAccountsButton"><property name="text"><string>账号与店铺…</string></property></widget></item>
+             <item><widget class="QPushButton" name="settingsIndexBookButton"><property name="text"><string>查看 / 更新索引</string></property></widget></item>
              <item><spacer name="settingsStretch"><property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property></spacer></item>
             </layout>
            </item>

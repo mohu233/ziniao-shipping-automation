@@ -46,8 +46,12 @@ private:
 
     QString pythonProgram() const;
     QString projectDirectory() const;
+    QString productIndexPath(const QString &setting) const;
+    void saveEnvironmentSettings();
+    void openProductIndex();
     void validate(bool demo);
     void checkEnvironment();
+    void configureAccounts();
     void startProcess(Operation operation, const QStringList &arguments);
     void collectProcessOutput();
     void finishProcess(int exitCode, QProcess::ExitStatus exitStatus);

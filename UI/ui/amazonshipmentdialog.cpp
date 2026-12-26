@@ -39,21 +39,20 @@ QLabel *plainLabel(const QString &text, QWidget *parent = nullptr)
 }
 
 AmazonShipmentDialog::AmazonShipmentDialog(const QString &python, const QString &root, const QString &scan,
-                                           const QString &mode, QWidget *parent)
+                                           const QString &mode, const QString &store, QWidget *parent)
     : QDialog(parent)
     , python_(python)
     , root_(root)
     , scan_(scan)
     , mode_(mode)
+    , store_(store)
 {
     setWindowTitle(tr("001 · 创建 Amazon 货件"));
     resize(760, 510);
 
     auto *layout = new QVBoxLayout(this);
     auto *summary = new QFormLayout;
-    const QString configuredStore = qEnvironmentVariable("ZINIAO_STORE_NAME");
-    const QString store = configuredStore.isEmpty() ? QStringLiteral("CH亚马逊-杭杭") : configuredStore;
-    summary->addRow(tr("站点与店铺"), plainLabel(tr("美国站 · %1").arg(store)));
+    summary->addRow(tr("站点与店铺"), plainLabel(tr("美国站 · %1").arg(store_)));
     summary->addRow(tr("运输方式"), plainLabel(mode_ == QStringLiteral("sea") ? tr("海运") : tr("空运")));
     summary->addRow(tr("扫码装箱表"), plainLabel(QDir::toNativeSeparators(scan_)));
     layout->addLayout(summary);
@@ -153,7 +152,7 @@ void AmazonShipmentDialog::start()
     process_.setProcessEnvironment(environment);
     process_.setWorkingDirectory(root_);
     process_.start(python_, pythonCommand({script, QStringLiteral("--workbook"), scan_, QStringLiteral("--mode"),
-                                          mode_, QStringLiteral("--qt-events")}));
+                                          mode_, QStringLiteral("--expected-store"), store_, QStringLiteral("--qt-events")}));
     refreshActions();
 }
 

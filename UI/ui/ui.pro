@@ -10,13 +10,17 @@ SOURCES += \
     main.cpp \
     mainwindow.cpp \
     customspage.cpp \
-    amazonshipmentdialog.cpp
+    amazonshipmentdialog.cpp \
+    productindexdialog.cpp \
+    workbenchconfigdialog.cpp
 
 HEADERS += \
     mainwindow.h \
     customspage.h \
     amazonshipmentdialog.h \
-    pythonruntime.h
+    pythonruntime.h \
+    productindexdialog.h \
+    workbenchconfigdialog.h
 
 FORMS += \
     mainwindow.ui

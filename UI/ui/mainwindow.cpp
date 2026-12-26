@@ -1,15 +1,19 @@
 #include "mainwindow.h"
 #include "amazonshipmentdialog.h"
+#include "productindexdialog.h"
 #include "pythonruntime.h"
+#include "workbenchconfigdialog.h"
 #include "ui_mainwindow.h"
 
 #include <QButtonGroup>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QJsonArray>
 #include <QListWidgetItem>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -140,6 +144,8 @@ MainWindow::MainWindow(QWidget *parent)
     ui->pythonPath->setText(missingInterpreter ? defaultPython() : configuredPython);
     const QString configuredRoot = settings.value(QStringLiteral("engine/root")).toString();
     ui->projectPath->setText(isProjectDirectory(configuredRoot) ? configuredRoot : findProjectDirectory());
+    ui->productIndexPath->setText(QDir::toNativeSeparators(settings.value(QStringLiteral("engine/productIndex")).toString()));
+    ui->productIndexPath->setPlaceholderText(QDir::toNativeSeparators(productIndexPath({})));
     const int rememberedMode = ui->transportMode->findData(settings.value(QStringLiteral("batch/mode"), QStringLiteral("sea")));
     if (rememberedMode >= 0)
         ui->transportMode->setCurrentIndex(rememberedMode);
@@ -225,7 +231,18 @@ MainWindow::MainWindow(QWidget *parent)
         if (!path.isEmpty())
             ui->projectPath->setText(QDir::toNativeSeparators(path));
     });
+    connect(ui->projectPath, &QLineEdit::textChanged, this, [this] {
+        ui->productIndexPath->setPlaceholderText(QDir::toNativeSeparators(productIndexPath({})));
+    });
+    connect(ui->pickProductIndexButton, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, tr("选择产品索引表"),
+            productIndexPath(ui->productIndexPath->text()), tr("Excel 工作簿 (*.xlsx)"));
+        if (!path.isEmpty())
+            ui->productIndexPath->setText(QDir::toNativeSeparators(path));
+    });
+    connect(ui->settingsIndexBookButton, &QPushButton::clicked, this, &MainWindow::openProductIndex);
     connect(ui->saveSettingsButton, &QPushButton::clicked, this, &MainWindow::checkEnvironment);
+    connect(ui->configureAccountsButton, &QPushButton::clicked, this, &MainWindow::configureAccounts);
 
     process_.setProcessChannelMode(QProcess::MergedChannels);
     connect(&process_, &QProcess::readyReadStandardOutput, this, &MainWindow::collectProcessOutput);
@@ -287,7 +304,9 @@ void MainWindow::showStage(int index)
     const Stage &stage = stages.at(index);
     ui->stepTitle->setText(stage.title);
     ui->stepDescription->setText(stage.description);
-    ui->attachmentHint->setText(stage.handoff);
+    ui->attachmentHint->setText(index == 3 && ui->customsPage->skipsCustoms()
+        ? tr("本批已跳过报关，可继续登记领星装箱资料。需要草单的交接请先补齐对应资料。")
+        : stage.handoff);
     if (index == 2)
         syncCustomsContext();
     ui->stepPages->setCurrentWidget(index == 2 ? ui->customsPage : ui->stepPages->widget(index == 0 ? 0 : 1));
@@ -362,10 +381,14 @@ void MainWindow::refreshActions()
     ui->transportMode->setEnabled(idle);
     ui->newBatchButton->setEnabled(idle);
     ui->saveSettingsButton->setEnabled(idle);
+    ui->configureAccountsButton->setEnabled(idle);
     ui->pythonPath->setEnabled(idle);
     ui->projectPath->setEnabled(idle);
+    ui->productIndexPath->setEnabled(idle);
     ui->pickPythonButton->setEnabled(idle);
     ui->pickProjectButton->setEnabled(idle);
+    ui->pickProductIndexButton->setEnabled(idle);
+    ui->settingsIndexBookButton->setEnabled(idle);
 
     const int step = ui->stageList->currentRow();
     const int row = ui->artifactTable->currentRow();
@@ -447,8 +470,10 @@ void MainWindow::invalidateValidation()
 
 void MainWindow::syncCustomsContext()
 {
+    const QString indexSetting = QSettings().value(QStringLiteral("engine/productIndex")).toString();
     ui->customsPage->setContext(pythonProgram(), projectDirectory(), QDir::fromNativeSeparators(ui->scanPath->text()),
-                                ui->transportMode->currentData().toString(), QDir::fromNativeSeparators(attachments_.at(1).at(0)));
+                                ui->transportMode->currentData().toString(), QDir::fromNativeSeparators(attachments_.at(1).at(0)),
+                                productIndexPath(indexSetting));
 }
 
 void MainWindow::runAmazonShipment()
@@ -475,6 +500,29 @@ void MainWindow::runAmazonShipment()
         return;
     }
 
+    QFile shipmentEngine(QDir(root).filePath(QStringLiteral("ziniao_login.py")));
+    if (!shipmentEngine.open(QIODevice::ReadOnly) || !shipmentEngine.readAll().contains("--expected-store")) {
+        QMessageBox::warning(this, tr("001 需要更新"),
+            tr("当前业务目录中的 001 脚本版本较旧。更新 ziniao_login.py 后，工作台才能按界面确认的店铺启动。"));
+        return;
+    }
+
+    QJsonObject config = WorkbenchConfigDialog::readConfiguration(python, root);
+    if (!config.value(QStringLiteral("ziniao_ready")).toBool()) {
+        WorkbenchConfigDialog setup(python, root, config, this);
+        if (setup.exec() != QDialog::Accepted)
+            return;
+        config = setup.configuration();
+        if (!config.value(QStringLiteral("ziniao_ready")).toBool()) {
+            QStringList missing;
+            for (const QJsonValue &field : config.value(QStringLiteral("ziniao_missing")).toArray())
+                missing.append(field.toString());
+            QMessageBox::warning(this, tr("请补齐紫鸟配置"),
+                tr("请在「账号与店铺」补齐紫鸟配置。%1").arg(missing.join(QStringLiteral("、"))));
+            return;
+        }
+    }
+
     bool hasPriorDocuments = false;
     for (int stage = 1; stage < attachments_.size(); ++stage) {
         for (const QString &path : attachments_.at(stage))
@@ -486,7 +534,8 @@ void MainWindow::runAmazonShipment()
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
 
-    AmazonShipmentDialog dialog(python, root, scan, ui->transportMode->currentData().toString(), this);
+    AmazonShipmentDialog dialog(python, root, scan, ui->transportMode->currentData().toString(),
+                                config.value(QStringLiteral("effective_store_name")).toString(), this);
     connect(&dialog, &AmazonShipmentDialog::resultReady, this, [this, &dialog](const QString &path) {
         if (!QFileInfo(path).isFile() || path == attachments_.at(1).at(0))
             return;
@@ -565,6 +614,36 @@ QString MainWindow::projectDirectory() const
     return QDir::fromNativeSeparators(ui->projectPath->text().trimmed());
 }
 
+QString MainWindow::productIndexPath(const QString &setting) const
+{
+    const QString path = QDir::fromNativeSeparators(setting.trimmed());
+    if (QDir::isAbsolutePath(path))
+        return QDir::cleanPath(path);
+    const QString root = projectDirectory();
+    if (root.isEmpty())
+        return {};
+    return QDir::cleanPath(QDir(root).absoluteFilePath(path.isEmpty() ? QStringLiteral("索引表.xlsx") : path));
+}
+
+void MainWindow::saveEnvironmentSettings()
+{
+    QSettings settings;
+    settings.setValue(QStringLiteral("engine/python"), ui->pythonPath->text().trimmed());
+    settings.setValue(QStringLiteral("engine/root"), ui->projectPath->text().trimmed());
+    settings.setValue(QStringLiteral("engine/productIndex"), ui->productIndexPath->text().trimmed());
+    syncCustomsContext();
+}
+
+void MainWindow::openProductIndex()
+{
+    const QString index = productIndexPath(ui->productIndexPath->text());
+    ProductIndexDialog dialog(pythonProgram(), projectDirectory(), index, this);
+    connect(&dialog, &ProductIndexDialog::indexUpdated, this, [this, index] {
+        ui->customsPage->invalidateIndex(index);
+    });
+    dialog.exec();
+}
+
 void MainWindow::validate(bool demo)
 {
     if (operation_ != Operation::Idle)
@@ -635,6 +714,20 @@ void MainWindow::validate(bool demo)
     refreshBatch();
 }
 
+void MainWindow::configureAccounts()
+{
+    if (operation_ != Operation::Idle || ui->customsPage->busy())
+        return;
+    const QString python = pythonProgram();
+    const QString root = projectDirectory();
+    WorkbenchConfigDialog dialog(python, root, WorkbenchConfigDialog::readConfiguration(python, root), this);
+    if (dialog.exec() == QDialog::Accepted) {
+        saveEnvironmentSettings();
+        ui->environmentLog->setPlainText(tr("配置已保存到 %1。")
+            .arg(QDir::toNativeSeparators(dialog.configuration().value(QStringLiteral("config_path")).toString())));
+    }
+}
+
 void MainWindow::checkEnvironment()
 {
     if (operation_ != Operation::Idle)
@@ -647,11 +740,7 @@ void MainWindow::checkEnvironment()
         return;
     }
 
-    QSettings settings;
-    settings.setValue(QStringLiteral("engine/python"), ui->pythonPath->text().trimmed());
-    settings.setValue(QStringLiteral("engine/root"), ui->projectPath->text().trimmed());
-
-    syncCustomsContext();
+    saveEnvironmentSettings();
     ui->environmentLog->setPlainText(tr("正在检查本地依赖…"));
     startProcess(Operation::CheckEnvironment, {
         QStringLiteral("-c"),
@@ -708,6 +797,12 @@ void MainWindow::finishProcess(int exitCode, QProcess::ExitStatus exitStatus)
         ui->environmentLog->appendPlainText(passed
             ? tr("工作环境已保存。装箱校验和报关工作簿依赖检查通过。")
             : tr("工作环境已保存。依赖检查未通过，请核对上方错误。"));
+        const QString index = productIndexPath(ui->productIndexPath->text());
+        const QFileInfo indexFile(index);
+        ui->environmentLog->appendPlainText((indexFile.isFile() && indexFile.suffix().compare(QStringLiteral("xlsx"), Qt::CaseInsensitive) == 0
+            ? tr("已找到产品索引表 %1。可打开「查看 / 更新索引」核对内容。")
+            : tr("当前路径没有可用的 Excel 索引表 %1。可浏览选表或从领星创建索引。"))
+            .arg(QDir::toNativeSeparators(index)));
     }
     operation_ = Operation::Idle;
     refreshBatch();
